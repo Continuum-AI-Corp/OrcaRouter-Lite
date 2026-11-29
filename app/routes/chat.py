@@ -41,9 +41,10 @@ from packages.desktop import hosted_state, prefs
 from packages.litellm_adapter.catalog import CATALOG, CATALOG_BY_ID
 from packages.litellm_adapter.hosted_catalog import is_free_hosted
 from packages.litellm_adapter.hosted_fallback import (
+    HOSTED_PROVIDER,
+    adapter_cost_metadata,
     hidden_params_of,
     hosted_bypass_of_local,
-    hosted_cost_usd,
     match_served_deployment,
 )
 from packages.litellm_adapter.types import UpstreamProviderError
@@ -274,12 +275,14 @@ async def _build_log_row(
     provider = meta.get("provider") or default_provider or "unknown"
     input_t = usage.get("prompt_tokens", 0) or 0
     output_t = usage.get("completion_tokens", 0) or 0
-    upstream_cost = _reported_cost_usd(usage.get("cost_usd"))
-    if route_notes.served_at_no_cost(provider, meta.get("model_group") or resolved) or upstream_cost == 0:
+    upstream_cost = _positive_cost_usd(usage.get("cost_usd"))
+    if route_notes.served_at_no_cost(provider, meta.get("model_group") or resolved) or _billed_free(
+        provider, meta, upstream_cost,
+    ):
         cost = 0
     else:
         cost = _compute_cost_microcents(
-            litellm_cost_usd=upstream_cost if upstream_cost is not None else _positive_cost_usd(meta.get("cost_usd")),
+            litellm_cost_usd=upstream_cost or _positive_cost_usd(meta.get("cost_usd")),
             model_id=resolved,
             input_tokens=input_t,
             output_tokens=output_t,
@@ -304,6 +307,23 @@ async def _build_log_row(
         error_type=error_type,
         is_streaming=body.stream,
         route_note=route_note,
+    )
+
+
+def _billed_free(provider: str, meta: dict, positive_body_cost: float | None) -> bool:
+    """A zero bill counts only with verified provenance.
+
+    usage.cost_usd == 0 alone may be a placeholder from a compatible
+    upstream that did not price the call, and _orca_meta.cost_usd is an
+    estimate. Only OrcaRouter's exact response-header bill, which the
+    adapter attaches as hosted_cost_usd after matching the call to an
+    OrcaRouter deployment, can establish a free request. A positive body
+    cost keeps precedence.
+    """
+    return (
+        positive_body_cost is None
+        and provider == HOSTED_PROVIDER
+        and _reported_cost_usd(meta.get("hosted_cost_usd")) == 0
     )
 
 
@@ -413,7 +433,7 @@ def _compute_cost_microcents(
 
     Two-tier strategy:
 
-      Tier 1 — upstream usage.cost_usd (explicit zero handled by the caller), then the adapter's estimate
+      Tier 1 — positive upstream usage.cost_usd (a verified zero bill is handled by the caller), then the adapter's estimate
       from _orca_meta. The latter is LiteLLM's `_hidden_params.response_cost`,
       computed when Router knew which provider it actually called. Its
       estimate can account for more than our catalog fallback:
@@ -1018,13 +1038,10 @@ async def execute_chat(
                 # attribution from the served model name against the active
                 # deployments — same lookup the non-stream adapter does.
                 served_group: str | None = None
+                hidden = hidden_params_of(stream_obj)
+                deployments = getattr(client, "_deployments", []) or []
+                served = match_served_deployment(deployments, hidden=hidden, served_model=agg_model)
                 if agg_provider == "unknown" and agg_model:
-                    deployments = getattr(client, "_deployments", []) or []
-                    served = match_served_deployment(
-                        deployments,
-                        hidden=hidden_params_of(stream_obj),
-                        served_model=agg_model,
-                    )
                     if served is not None:
                         agg_provider = served.provider
                         served_group = served.model_name
@@ -1057,19 +1074,17 @@ async def execute_chat(
                     )
                     if upstream_cost is not None:
                         usage_for_log["cost_usd"] = upstream_cost
+                estimate = _positive_cost_usd(hidden.get("response_cost")) or agg_cost_usd
                 synthetic = {
                     "model": agg_model or resolved_model,
                     "usage": usage_for_log,
                     "_orca_meta": {
                         "provider": agg_provider,
-                        "cost_usd": _positive_cost_usd(hidden_params_of(stream_obj).get("response_cost")) or agg_cost_usd,
+                        **adapter_cost_metadata(hidden, served, estimate),
                     },
                 }
                 if served_group:
                     synthetic["_orca_meta"]["model_group"] = served_group
-                hosted_cost = hosted_cost_usd(hidden_params_of(stream_obj))
-                if hosted_cost is not None:
-                    synthetic["_orca_meta"]["cost_usd"] = hosted_cost
                 if agg_fallback:
                     synthetic["_orca_meta"]["fallback"] = True
                 if agg_latency:

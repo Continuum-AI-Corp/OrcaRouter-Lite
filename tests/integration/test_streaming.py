@@ -261,11 +261,25 @@ async def test_cached_stream_cost_and_authoritative_controls_persist_to_spend(st
 
 
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("upstream_cost,expected", [(0.123, 123000), (0, 0)])
+@pytest.mark.parametrize("upstream_cost,billed_header,expected", [
+    pytest.param(0.123, None, 123000, id="positive-usage"),
+    # A bare zero may be an unpriced placeholder, not a free bill: keep
+    # the cache-aware estimate for token-bearing usage.
+    pytest.param(0, None, None, id="placeholder-zero"),
+    # OrcaRouter's exact response-header bill corroborates a genuine zero.
+    pytest.param(0, "0", 0, id="header-corroborated-zero"),
+    pytest.param(0, "0.0", 0, id="header-corroborated-zero-float"),
+    pytest.param(0, "0.05", 50000, id="positive-header-beats-zero-usage"),
+    pytest.param(0.123, "0", 123000, id="positive-usage-beats-zero-header"),
+    pytest.param(0, "not-a-number", None, id="malformed-header"),
+    # The header is the actual bill even when the body carries no cost.
+    pytest.param(None, "0", 0, id="header-only-zero"),
+    pytest.param(None, None, None, id="no-bill"),
+])
 async def test_hosted_upstream_cost_overrides_litellm_estimate_in_persisted_log(
-    stream_client, monkeypatch, stream, upstream_cost, expected,
+    stream_client, monkeypatch, stream, upstream_cost, billed_header, expected,
 ):
-    """Hosted usage.cost_usd is billing truth; SDK-computed cost is an estimate."""
+    """A positive hosted usage.cost_usd is billing truth; SDK-computed cost is an estimate."""
     from types import SimpleNamespace
 
     import httpx
@@ -279,14 +293,24 @@ async def test_hosted_upstream_cost_overrides_litellm_estimate_in_persisted_log(
 
     client, _ = stream_client
     model = "gpt-5"
+    if expected is None:
+        from packages.litellm_adapter.catalog import CATALOG_BY_ID
+
+        price = CATALOG_BY_ID[model]
+        expected = int((1000 * price.input_cost_per_token + 9000 * price.cache_read_input_token_cost
+                        + 100 * price.output_cost_per_token) * 1_000_000)
+        assert expected > 0
     adapter_responses = []
+    billed = {} if billed_header is None else {"X-OrcaRouter-beta-usd": billed_header}
 
     def transport(request):
         assert request.url.host == "provider.invalid"
         assert request.headers["X-OrcaRouter-beta-usd"] == "response"
         payload = json.loads(request.content)
         usage = {"prompt_tokens": 10000, "completion_tokens": 100, "total_tokens": 10100,
-                 "prompt_tokens_details": {"cached_tokens": 9000}, "cost_usd": upstream_cost}
+                 "prompt_tokens_details": {"cached_tokens": 9000}}
+        if upstream_cost is not None:
+            usage["cost_usd"] = upstream_cost
         base = {"id": "chatcmpl-hosted-cost", "model": model, "created": 1}
         if payload.get("stream"):
             frames = [
@@ -297,8 +321,8 @@ async def test_hosted_upstream_cost_overrides_litellm_estimate_in_persisted_log(
                 {**base, "object": "chat.completion.chunk", "choices": [], "usage": usage},
             ]
             data = "".join("data: " + json.dumps(frame) + "\n\n" for frame in frames) + "data: [DONE]\n\n"
-            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=data)
-        return httpx.Response(200, json={**base, "object": "chat.completion", "usage": usage,
+            return httpx.Response(200, headers={"content-type": "text/event-stream", **billed}, content=data)
+        return httpx.Response(200, headers=billed, json={**base, "object": "chat.completion", "usage": usage,
                                        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"},
                                                     "finish_reason": "stop"}]})
 
@@ -326,12 +350,15 @@ async def test_hosted_upstream_cost_overrides_litellm_estimate_in_persisted_log(
         assert _chunks_from_sse(response.text)[-1]["usage"]["prompt_tokens"] == 10000
         # LiteLLM rebuilds terminal usage and drops this extension there,
         # but its retained provider usage still carries the exact cost.
-        assert any(getattr(getattr(chunk, "usage", None), "cost_usd", None) == upstream_cost
-                   for chunk in adapter_responses[0].chunks)
+        if upstream_cost is not None:
+            assert any(getattr(getattr(chunk, "usage", None), "cost_usd", None) == upstream_cost
+                       for chunk in adapter_responses[0].chunks)
     else:
-        assert adapter_responses[0]["usage"]["cost_usd"] == upstream_cost
-        estimate = adapter_responses[0]["_orca_meta"]["cost_usd"]
-        assert estimate > 0 and estimate != upstream_cost
+        assert adapter_responses[0]["usage"].get("cost_usd") == upstream_cost
+        meta = adapter_responses[0]["_orca_meta"]
+        if billed_header is None:
+            assert meta["cost_usd"] > 0 and meta["cost_usd"] != upstream_cost
+            assert "hosted_cost_usd" not in meta
     async with session_mod._session_factory() as session:
         rows = (await session.execute(select(RequestLog))).scalars().all()
     assert [(row.provider, row.is_streaming, row.cost_microcents) for row in rows] == [
@@ -354,8 +381,8 @@ async def test_hosted_upstream_cost_overrides_litellm_estimate_in_persisted_log(
     pytest.param({}, {"completion_tokens": None}, 500, id="missing-final-completion"),
     pytest.param({"prompt_tokens": True}, {"prompt_tokens": 1}, 500, id="bool-counter"),
     pytest.param({"prompt_tokens": 1000.0}, {}, 500, id="float-counter"),
-    pytest.param({}, {"cost_usd": 0}, 0, id="final-zero"),
-    pytest.param({"cost_usd": 0}, {}, 0, id="recovered-zero"),
+    pytest.param({}, {"cost_usd": 0}, 500, id="final-zero-is-not-billing"),
+    pytest.param({"cost_usd": 0}, {}, 500, id="recovered-zero-is-not-billing"),
     pytest.param({}, {"cost_usd": 0.002}, 2000, id="latest-final-cost"),
     pytest.param({"cost_usd": -1}, {}, 500, id="negative-history"),
     pytest.param({"cost_usd": float("nan")}, {}, 500, id="nan-history"),
@@ -366,7 +393,7 @@ async def test_hosted_upstream_cost_overrides_litellm_estimate_in_persisted_log(
     pytest.param({}, {"cost_usd": float("nan")}, 500, id="nan-final-does-not-revive-history"),
     pytest.param({}, {"cost_usd": False}, 500, id="bool-final-does-not-revive-history"),
     pytest.param([{}, {"cost_usd": 0.002}], {}, 2000, id="latest-retained-cost"),
-    pytest.param([{}, {"cost_usd": 0}], {}, 0, id="latest-retained-zero"),
+    pytest.param([{}, {"cost_usd": 0}], {}, 500, id="latest-retained-zero-does-not-revive-history"),
     pytest.param([{}, {"cost_usd": -1}], {}, 500, id="latest-retained-invalid"),
     pytest.param([{}, {"prompt_tokens": 500, "cost_usd": 0.003}], {}, 500,
                  id="latest-retained-mismatch-does-not-revive-older-match"),

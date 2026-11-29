@@ -381,11 +381,15 @@ x-orca-cache: HIT          ← served from cache, no upstream call
 
 `GET /v1/analytics/savings?baseline=gpt-4o&days=7` reports what your traffic would have cost on always-GPT-4 vs what it actually cost. The dashboard shows it as a tile.
 
-Request logs prefer an explicit nonnegative upstream `usage.cost_usd` (including
-a billed zero), followed by a positive adapter-reported estimate. Streaming
-cost recovered from earlier usage must match the final prompt/completion counts
-without conflicting known cache-read/write counts. Otherwise they estimate
-cost from the local LiteLLM catalog, applying an explicit cache-read rate to
+On paid routes, request logs prefer a positive upstream `usage.cost_usd`.
+A zero in that field can mean the upstream did not price the request. A matched
+OrcaRouter deployment can confirm a free request with a zero
+`X-OrcaRouter-beta-usd` response header. Without a reported bill, logs use
+the adapter's positive estimate, then the local LiteLLM catalog. A streaming
+charge recovered from earlier usage must match the final prompt/completion
+counts without conflicting known cache-read/write counts.
+
+The catalog applies an explicit cache-read rate to
 valid cached tokens within the inclusive prompt count. Missing rates or
 invalid cache counters keep the ordinary input estimate; discounts are not
 borrowed from guessed model versions or the originally requested model.

@@ -7,7 +7,7 @@ falsely inflated the savings-vs-baseline percentage on
 
 Current implementation is two-tier:
 
-  Tier 1 — nonnegative upstream usage.cost_usd, then LiteLLM's estimate from
+  Tier 1 — positive upstream usage.cost_usd, then the adapter cost from
   `_orca_meta`. The upstream billed cost wins when both are present.
   The adapter estimate knows about cache usage and provider aliasing.
 
@@ -28,7 +28,7 @@ import pytest
 
 @pytest.mark.parametrize("upstream,expected", [
     (0.123, 123000), (0.000125, 125),
-    (None, 500), (0, 0), (-1, 500), (float("nan"), 500),
+    (None, 500), (0, 500), (0.0, 500), (-1, 500), (float("nan"), 500),
     (float("inf"), 500), (True, 500), ("0.123", 500),
 ])
 async def test_log_prefers_valid_upstream_cost_then_adapter_estimate(upstream, expected):
@@ -46,6 +46,62 @@ async def test_log_prefers_valid_upstream_cost_then_adapter_estimate(upstream, e
         status_code=200, error_type=None, started_perf=time.perf_counter(),
         strategy="balanced", requested_model="gpt-5",
     )
+    assert row.cost_microcents == expected
+
+
+@pytest.mark.parametrize("provider,body,meta,expected", [
+    # OrcaRouter's verified header bill establishes a free request, with or
+    # without a body zero; a positive body cost keeps precedence.
+    ("orcarouter", 0, {"hosted_cost_usd": 0.0}, 0),
+    ("orcarouter", None, {"hosted_cost_usd": 0.0}, 0),
+    ("orcarouter", 0.123, {"hosted_cost_usd": 0.0}, 123000),
+    # Placeholders: a bare body zero, a generic zero estimate, or a zero
+    # attributed to another provider cannot zero token-bearing spend.
+    ("orcarouter", 0, {}, 500),
+    ("orcarouter", 0, {"hosted_cost_usd": "0"}, 500),
+    ("orcarouter", 0, {"hosted_cost_usd": True}, 500),
+    ("openai", 0, {"hosted_cost_usd": 0.0}, 500),
+    ("orcarouter", 0, {"hosted_cost_usd": 0.0005, "cost_usd": 0.0005}, 500),
+])
+async def test_zero_bill_requires_verified_hosted_provenance(provider, body, meta, expected):
+    import time
+
+    from app.routes.chat import _build_log_row
+    from app.schemas import ChatCompletionRequest
+    from packages.auth.types import KeyContext
+
+    usage = {"prompt_tokens": 1, "completion_tokens": 1}
+    if body is not None:
+        usage["cost_usd"] = body
+    row = await _build_log_row(
+        body=ChatCompletionRequest(model="gpt-5", messages=[{"role": "user", "content": "hi"}]),
+        kc=KeyContext(key_id="test-key", workspace_id="test-workspace", name="test"),
+        response={"model": "gpt-5", "usage": usage,
+                  "_orca_meta": {"provider": provider, "cost_usd": 0.0005, **meta}},
+        status_code=200, error_type=None, started_perf=time.perf_counter(),
+        strategy="balanced", requested_model="gpt-5",
+    )
+    assert row.cost_microcents == expected
+
+
+async def test_generic_zero_estimate_with_zero_body_uses_catalog():
+    import time
+
+    from app.routes.chat import _build_log_row, _compute_cost_microcents
+    from app.schemas import ChatCompletionRequest
+    from packages.auth.types import KeyContext
+
+    row = await _build_log_row(
+        body=ChatCompletionRequest(model="gpt-5", messages=[{"role": "user", "content": "hi"}]),
+        kc=KeyContext(key_id="test-key", workspace_id="test-workspace", name="test"),
+        response={"model": "gpt-5", "usage": {"prompt_tokens": 1000, "completion_tokens": 100, "cost_usd": 0},
+                  "_orca_meta": {"provider": "orcarouter", "cost_usd": 0}},
+        status_code=200, error_type=None, started_perf=time.perf_counter(),
+        strategy="balanced", requested_model="gpt-5",
+    )
+    expected = _compute_cost_microcents(litellm_cost_usd=None, model_id="gpt-5",
+                                        input_tokens=1000, output_tokens=100, provider="orcarouter")
+    assert expected > 0
     assert row.cost_microcents == expected
 
 

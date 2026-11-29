@@ -79,3 +79,49 @@ async def test_the_hosted_cost_header_prices_a_request(monkeypatch):
     assert out["_orca_meta"]["cost_usd"] == pytest.approx(0.0123)
     assert out["_orca_meta"]["provider"] == "orcarouter"
     assert out["_orca_meta"]["model_group"] == "claude-sonnet-4.6"
+
+
+@pytest.mark.parametrize("hosted,header,estimate,cost,billed", [
+    # A matched OrcaRouter deployment's header is the exact bill, zero included.
+    (True, "0", 0.002, 0.0, 0.0),
+    (True, "0.0123", 0.002, 0.0123, 0.0123),
+    (True, None, 0.002, 0.002, None),
+    (True, "nan", 0.002, 0.002, None),
+    (True, "-1", 0.002, 0.002, None),
+    # A non-hosted zero header never masks the estimate or proves a free bill;
+    # a positive one keeps its historical precedence.
+    (False, "0", 0.002, 0.002, None),
+    (False, "0.0123", 0.002, 0.0123, None),
+])
+async def test_only_a_matched_hosted_header_is_kept_as_the_exact_bill(
+    monkeypatch, hosted, header, estimate, cost, billed,
+):
+    from packages.litellm_adapter import client as client_mod
+    from packages.litellm_adapter.types import ProviderDeployment
+
+    if hosted:
+        dep = ProviderDeployment(model_name="claude-sonnet-4.6", litellm_model="anthropic/claude-sonnet-4.6",
+                                 api_key="sk-orca", api_base="http://orca.test/v1", provider="orcarouter",
+                                 custom_llm_provider="openai", deployment_id="hosted::anthropic/claude-sonnet-4.6")
+    else:
+        dep = ProviderDeployment(model_name="claude-sonnet-4.6", litellm_model="anthropic/claude-sonnet-4.6",
+                                 api_key="sk-own", provider="anthropic", deployment_id="byok::claude-sonnet-4.6")
+    hidden = {"model_id": dep.deployment_id, "response_cost": estimate}
+    if dep.api_base:
+        hidden["api_base"] = dep.api_base
+    if header is not None:
+        hidden["additional_headers"] = {"llm_provider-x-orcarouter-beta-usd": header}
+
+    class _Resp:
+        _hidden_params = hidden
+
+        def model_dump(self):
+            return {"model": "anthropic/claude-sonnet-4.6", "choices": [], "usage": {}}
+
+    fake_router = MagicMock()
+    fake_router.acompletion = AsyncMock(return_value=_Resp())
+    monkeypatch.setattr("litellm.Router", lambda **kw: fake_router)
+    out = await client_mod.OrcaLiteLLMClient([dep]).acompletion(model="claude-sonnet-4.6", messages=[])
+    assert out["_orca_meta"]["provider"] == dep.provider
+    assert out["_orca_meta"]["cost_usd"] == pytest.approx(cost)
+    assert out["_orca_meta"].get("hosted_cost_usd") == billed
