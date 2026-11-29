@@ -378,22 +378,38 @@ def _matching_upstream_cost_usd(cost_usage: object, final_usage: dict) -> float 
     return cost
 
 
-def _retained_upstream_cost_usd(stream_obj: object, final_usage: dict) -> float | None:
-    """LiteLLM may omit upstream extensions when rebuilding terminal usage.
-
-    Recover only the latest explicit usage.cost_usd when its counters match
-    final usage, never locally computed usage.cost. A newer invalid or
-    mismatched bill must not revive an older one. Wrappers without this
-    optional history continue through the usual fallback.
-    """
+def _retained_history(stream_obj: object) -> list | tuple | None:
     chunks = getattr(stream_obj, "chunks", None)
-    if not isinstance(chunks, (list, tuple)):
-        return None
-    for chunk in reversed(chunks):
-        usage = _usage_field(chunk, "usage")
-        if _usage_field(usage, "cost_usd") is not None:
+    return chunks if isinstance(chunks, (list, tuple)) else None
+
+
+def _retained_upstream_cost_usd(
+    stream_obj: object, final_usage: dict, *, observed_usage: dict | None = None,
+    initial_history: list | tuple | None = None, prefilled: int = 0, seen: int = 0,
+) -> float | None:
+    """Recover the latest reported cost when a terminal usage frame omits it.
+
+    LiteLLM appends raw chunks before yielding. In a live history, the length
+    at the last observed bill (`seen`) separates newer raw frames from older
+    ones. Frames buffered before iteration, or from a replacement history,
+    have no reliable order relative to the observed bill.
+    """
+    observed = _matching_upstream_cost_usd(observed_usage, final_usage) if observed_usage is not None else None
+    chunks = _retained_history(stream_obj)
+    if chunks is None:
+        return observed
+    ordered = chunks is initial_history and prefilled <= seen <= len(chunks)
+    for index in range(len(chunks) - 1, -1, -1):
+        usage = _usage_field(chunks[index], "usage")
+        if _usage_field(usage, "cost_usd") is None:
+            continue
+        # Stop at the newest raw bill, even when its value or counters are invalid.
+        if observed_usage is None or (ordered and index >= seen):
             return _matching_upstream_cost_usd(usage, final_usage)
-    return None
+        if ordered and index >= prefilled:
+            return observed
+        return observed if _matching_upstream_cost_usd(usage, final_usage) == observed else None
+    return observed
 
 
 def _cache_read_tokens(usage: dict, input_tokens: int) -> int:
@@ -1013,6 +1029,11 @@ async def execute_chat(
             agg_latency = 0
             agg_cost_usd: float | None = None
             agg_upstream_usage: dict | None = None
+            agg_upstream_seen = 0
+            # Entries already retained before consumption have no order
+            # relative to the frames this stream yields.
+            retained_history = _retained_history(stream_obj)
+            retained_prefilled = len(retained_history or ())
             # The first chunk's `model` field tells us what LiteLLM actually
             # served (could be a cascaded fallback, not the resolved primary).
             agg_model: str | None = None
@@ -1067,10 +1088,9 @@ async def execute_chat(
                 # never replaced by an earlier frame. Only a missing bill
                 # can be recovered, and only for the same usage evidence.
                 if agg_usage.get("cost_usd") is None:
-                    upstream_cost = (
-                        _matching_upstream_cost_usd(agg_upstream_usage, agg_usage)
-                        if agg_upstream_usage is not None
-                        else _retained_upstream_cost_usd(stream_obj, agg_usage)
+                    upstream_cost = _retained_upstream_cost_usd(
+                        stream_obj, agg_usage, observed_usage=agg_upstream_usage,
+                        initial_history=retained_history, prefilled=retained_prefilled, seen=agg_upstream_seen,
                     )
                     if upstream_cost is not None:
                         usage_for_log["cost_usd"] = upstream_cost
@@ -1267,6 +1287,7 @@ async def execute_chat(
                         agg_usage = d["usage"]
                         if agg_usage.get("cost_usd") is not None:
                             agg_upstream_usage = deepcopy(agg_usage)
+                            agg_upstream_seen = len(_retained_history(stream_obj) or ())
                     if d.get("model"):
                         agg_model = d["model"]
                     last_d = d

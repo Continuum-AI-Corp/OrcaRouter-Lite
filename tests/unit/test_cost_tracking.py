@@ -144,6 +144,23 @@ def test_retained_stream_history_requires_associated_upstream_cost(history, expe
     assert _retained_upstream_cost_usd(object(), usage) is None
 
 
+@pytest.mark.parametrize("replace_history", [False, True], ids=["prefilled", "replaced"])
+@pytest.mark.parametrize("retained,expected", [
+    (0.002, None), (-1, None), (0, None), (0.001, 0.001), (None, 0.001),
+])
+def test_bills_without_a_shared_order_must_agree(replace_history, retained, expected):
+    from app.routes.chat import _retained_upstream_cost_usd
+
+    counters = {"prompt_tokens": 1000, "completion_tokens": 100}
+    observed = {**counters, "cost_usd": 0.001}
+    history = [{"usage": observed}, {"usage": {**counters, "cost_usd": retained}}]
+    stream = SimpleNamespace(chunks=list(history) if replace_history else history)
+    assert _retained_upstream_cost_usd(
+        stream, counters, observed_usage=observed, initial_history=history,
+        prefilled=len(history), seen=len(history),
+    ) == expected
+
+
 @pytest.mark.parametrize("details,top,rate,provider,expected", [
     ({"cached_tokens": 9000}, None, 1.25e-6, "openai", 14750),
     ({"cached_tokens": 9000, "cache_write_tokens": 500}, None, 1.25e-6, "openai", 14750),

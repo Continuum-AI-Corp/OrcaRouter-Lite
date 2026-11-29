@@ -387,7 +387,10 @@ OrcaRouter deployment can confirm a free request with a zero
 `X-OrcaRouter-beta-usd` response header. Without a reported bill, logs use
 the adapter's positive estimate, then the local LiteLLM catalog. A streaming
 charge recovered from earlier usage must match the final prompt/completion
-counts without conflicting known cache-read/write counts.
+counts without conflicting known cache-read/write counts. When a stream
+reports several charges, logs use the latest one across yielded and retained
+frames. If the wrapper leaves their order ambiguous and the charges disagree,
+logs fall back to the estimate.
 
 The catalog applies an explicit cache-read rate to
 valid cached tokens within the inclusive prompt count. Missing rates or

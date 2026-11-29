@@ -320,6 +320,9 @@ async def test_hosted_upstream_cost_overrides_litellm_estimate_in_persisted_log(
                  "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
                 {**base, "object": "chat.completion.chunk", "choices": [], "usage": usage},
             ]
+            if upstream_cost is not None:
+                # LiteLLM retains this provisional bill before the final usage-only frame.
+                frames[1]["usage"] = {**usage, "cost_usd": 0.001}
             data = "".join("data: " + json.dumps(frame) + "\n\n" for frame in frames) + "data: [DONE]\n\n"
             return httpx.Response(200, headers={"content-type": "text/event-stream", **billed}, content=data)
         return httpx.Response(200, headers=billed, json={**base, "object": "chat.completion", "usage": usage,
@@ -351,8 +354,9 @@ async def test_hosted_upstream_cost_overrides_litellm_estimate_in_persisted_log(
         # LiteLLM rebuilds terminal usage and drops this extension there,
         # but its retained provider usage still carries the exact cost.
         if upstream_cost is not None:
-            assert any(getattr(getattr(chunk, "usage", None), "cost_usd", None) == upstream_cost
-                       for chunk in adapter_responses[0].chunks)
+            bills = [getattr(getattr(chunk, "usage", None), "cost_usd", None)
+                     for chunk in adapter_responses[0].chunks]
+            assert [bill for bill in bills if bill is not None] == [0.001, upstream_cost]
     else:
         assert adapter_responses[0]["usage"].get("cost_usd") == upstream_cost
         meta = adapter_responses[0]["_orca_meta"]
@@ -448,6 +452,94 @@ async def test_recovered_stream_bill_matches_final_usage_in_sql_and_spend(
         rows = (await session.execute(select(RequestLog))).scalars().all()
     assert [(row.input_tokens, row.output_tokens, row.cost_microcents) for row in rows] == [
         (terminal.get("prompt_tokens", 0), terminal.get("completion_tokens", 0), expected),
+    ]
+    spend = await client.get("/v1/analytics/spend")
+    assert spend.status_code == 200
+    assert spend.json()["total_microcents"] == expected
+
+
+_SEEN, _RAW, _BOTH = "seen", "raw", "both"
+
+
+@pytest.mark.parametrize("events,final,expected", [
+    pytest.param([("prefilled", {"cost_usd": 0.001}), (_BOTH, {"cost_usd": 0.003})], {}, 3000,
+                 id="live-revision-supersedes-prefilled-bill"),
+    pytest.param([(_BOTH, {"cost_usd": 0.001}), (_RAW, {"cost_usd": 0.002})], {}, 2000,
+                 id="newer-raw-bill-beats-stale-observed"),
+    pytest.param([(_SEEN, {"cost_usd": 0.001}), (_RAW, {"cost_usd": 0.002})], {}, 2000,
+                 id="newer-raw-bill-beats-unretained-observed"),
+    pytest.param([(_RAW, {"cost_usd": 0.002}), (_BOTH, {"cost_usd": 0.003})], {}, 3000,
+                 id="newer-observed-bill-beats-stale-raw"),
+    pytest.param([(_RAW, {"cost_usd": 0.002}), (_SEEN, {"cost_usd": 0.003})], {}, 3000,
+                 id="newer-unretained-observed-beats-live-stale-raw"),
+    pytest.param([(_RAW, {"cost_usd": 0.002}), (_SEEN, {"cost_usd": 0.002})], {}, 2000,
+                 id="unretained-observed-agreeing-with-raw"),
+    pytest.param([(_RAW, {"cost_usd": 0.002}), (_BOTH, {"cost_usd": -1})], {}, 500,
+                 id="newer-invalid-observed-does-not-revive-stale-raw"),
+    pytest.param([(_RAW, {"cost_usd": 0.002}), (_BOTH, {"cost_usd": 0})], {}, 500,
+                 id="newer-zero-observed-does-not-revive-stale-raw"),
+    pytest.param([(_RAW, {"cost_usd": 0.002}), (_BOTH, {"prompt_tokens": 500, "cost_usd": 0.003})], {}, 500,
+                 id="newer-mismatched-observed-does-not-revive-stale-raw"),
+    pytest.param([(_RAW, {"cost_usd": 0.002}), (_SEEN, {"cost_usd": -1})], {}, 500,
+                 id="unretained-invalid-observed-does-not-revive-raw"),
+    pytest.param([(_BOTH, {"cost_usd": 0.001}), (_RAW, {"cost_usd": -1})], {}, 500,
+                 id="newer-invalid-raw-does-not-revive-observed"),
+    pytest.param([(_BOTH, {"cost_usd": 0.001}), (_RAW, {"cost_usd": 0})], {}, 500,
+                 id="newer-zero-raw-does-not-revive-observed"),
+    pytest.param([(_BOTH, {"cost_usd": 0.001}), (_RAW, {"prompt_tokens": 500, "cost_usd": 0.003})], {}, 500,
+                 id="newer-mismatched-raw-does-not-revive-observed"),
+    pytest.param([(_BOTH, {"cost_usd": 0.001}), (_RAW, {})], {}, 1000,
+                 id="newer-unbilled-raw-keeps-observed"),
+    pytest.param([(_BOTH, {"cost_usd": 0.001}), (_RAW, {"cost_usd": 0.002})], {"cost_usd": 0.004}, 4000,
+                 id="final-explicit-bill-wins"),
+    pytest.param([(_BOTH, {"cost_usd": 0.001}), (_RAW, {"cost_usd": 0.002})], {"cost_usd": -1}, 500,
+                 id="final-invalid-bill-blocks-both-histories"),
+])
+async def test_mixed_observed_and_retained_bills_use_newest_in_sql_and_spend(
+    stream_client, events, final, expected,
+):
+    """Observed (dumped) and raw retained usage interleave; the newest bill wins.
+
+    Mirrors the pinned LiteLLM wrapper lifecycle: a frame is appended to
+    `chunks` before it is returned, and usage-only provider frames are kept
+    in `chunks` without ever reaching the caller.
+    """
+    from types import SimpleNamespace
+
+    from sqlalchemy import select
+
+    from packages.db import session as session_mod
+    from packages.db.models.request_log import RequestLog
+
+    client, fake = stream_client
+    terminal = {"prompt_tokens": 1000, "completion_tokens": 100, **final}
+
+    class Stream:
+        def __init__(self):
+            self.chunks = [
+                SimpleNamespace(usage=SimpleNamespace(**{**terminal, **fields}))
+                for kind, fields in events if kind == "prefilled"
+            ]
+
+        async def __aiter__(self):
+            for kind, overrides in events:
+                usage = {"prompt_tokens": 1000, "completion_tokens": 100, **overrides}
+                if kind in (_RAW, _BOTH):
+                    self.chunks.append(SimpleNamespace(usage=SimpleNamespace(**usage)))
+                if kind in (_SEEN, _BOTH):
+                    yield {"model": "gpt-4o-mini", "choices": [], "usage": usage}
+            yield {"model": "gpt-4o-mini", "choices": [], "usage": terminal,
+                   "_orca_meta": {"provider": "openai", "cost_usd": 0.0005}}
+
+    fake.acompletion.side_effect = lambda **kwargs: Stream()
+    response = await client.post("/v1/chat/completions", json={
+        "model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}], "stream": True,
+    })
+    assert response.status_code == 200
+    async with session_mod._session_factory() as session:
+        rows = (await session.execute(select(RequestLog))).scalars().all()
+    assert [(row.input_tokens, row.output_tokens, row.cost_microcents) for row in rows] == [
+        (1000, 100, expected),
     ]
     spend = await client.get("/v1/analytics/spend")
     assert spend.status_code == 200
