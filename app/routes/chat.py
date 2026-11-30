@@ -907,11 +907,13 @@ async def execute_chat(
         # so our log row gets input=0, output=0 and the cost calculation
         # rounds to zero. Almost no client knows to opt-in to this flag,
         # which would silently zero out streaming spend in the dashboard.
-        # Honor an explicit `include_usage=False` from the client if they
-        # really want to disable it (e.g. wire-format compatibility tests).
+        # It is forced on even when the client sends `include_usage=False`:
+        # without usage the request is logged at $0 and never counts toward
+        # the daily budget or an agent's cap. Such a client still gets the
+        # stream it asked for: `usage` is stripped from what it receives.
         existing_so = completion_kwargs.get("stream_options") or {}
-        if "include_usage" not in existing_so:
-            completion_kwargs["stream_options"] = {**existing_so, "include_usage": True}
+        client_hides_usage = existing_so.get("include_usage") is False
+        completion_kwargs["stream_options"] = {**existing_so, "include_usage": True}
 
         async def _log_pre_stream_failure(status: int, err_type: str | None) -> None:
             """Persist a row for a stream that failed BEFORE its first chunk.
@@ -1212,6 +1214,10 @@ async def execute_chat(
                     if d.get("model"):
                         agg_model = d["model"]
                     last_d = d
+                    if client_hides_usage and "usage" in d:
+                        d = {k: v for k, v in d.items() if k != "usage"}
+                        if not d.get("choices"):
+                            continue  # the usage-only frame
                     yield f"data: {json.dumps(d, separators=(',', ':'))}\n\n"
                 # A trailing frame that already carries `usage` is the usage
                 # frame, whether or not `choices` is empty. LiteLLM's
@@ -1224,7 +1230,7 @@ async def execute_chat(
                 # aggregated from an earlier chunk and the stream did not
                 # end with it.
                 last_had_usage = bool(last_d.get("usage"))
-                if agg_usage and not last_had_usage:
+                if agg_usage and not last_had_usage and not client_hides_usage:
                     yield (
                         "data: "
                         + json.dumps(
