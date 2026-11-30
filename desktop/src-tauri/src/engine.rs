@@ -11,7 +11,10 @@
 //!
 //! Trust: before the app sends the engine its key, the engine must answer a
 //! random challenge with an HMAC keyed by the per-launch secret `orca up`
-//! wrote to engine.json (0600). Another program on the port can't.
+//! wrote to engine.json (0600). Another program on the port can't. This runs
+//! before every request that carries the key, not only at startup: the
+//! engine can stop (or crash) and another program can take the port while
+//! the app keeps running.
 
 use std::fs::OpenOptions;
 use std::path::PathBuf;
@@ -92,6 +95,10 @@ pub fn verify_engine(home: &std::path::Path, port: u16) -> Result<(), String> {
         .and_then(|s| serde_json::from_str(&s).ok())
         .ok_or_else(|| format!("{} is missing; the engine on port {port} wasn't started by Orca.", home.join("engine.json").display()))?;
     let secret = info.get("secret").and_then(|s| s.as_str()).unwrap_or_default();
+    if secret.is_empty() {
+        // Anyone can compute an HMAC with an empty key.
+        return Err(format!("{} has no secret; the engine on port {port} wasn't started by Orca.", home.join("engine.json").display()));
+    }
     let challenge = random_hex(16);
     let proof = ureq::get(&format!("{}/health/identity", base_url(port)))
         .query("challenge", &challenge)
@@ -124,8 +131,10 @@ impl Engine {
     /// Reuse an engine already listening on the port (e.g. `orca up` in a
     /// terminal) if it proves it is ours; otherwise start one.
     pub fn start() -> Result<Engine, String> {
-        let port = port();
-        let home = orca_home();
+        Self::start_at(orca_home(), port())
+    }
+
+    fn start_at(home: PathBuf, port: u16) -> Result<Engine, String> {
         std::fs::create_dir_all(&home).map_err(|e| format!("Can't create {}: {e}", home.display()))?;
 
         let mut child = None;
@@ -211,15 +220,21 @@ impl Engine {
         self.key.lock().map(|k| k.clone()).unwrap_or_default()
     }
 
-    /// Did an engine we started exit on its own?
+    /// Does the program on the port still prove it is our engine?
+    pub fn verified(&self) -> bool {
+        verify_engine(&self.home, self.port).is_ok()
+    }
+
+    /// Is the engine gone: one we started exited, or whatever is on the port
+    /// now (an `orca up` we reused that was stopped, or another program that
+    /// took the port) can't prove it is ours? Answering `/health` is not
+    /// enough, since any program can.
     pub fn exited(&self) -> bool {
-        match self.child.lock() {
-            Ok(mut c) => match c.as_mut() {
-                Some(child) => matches!(child.try_wait(), Ok(Some(_))),
-                None => !healthy(self.port),
-            },
+        let child_exited = match self.child.lock() {
+            Ok(mut c) => c.as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(Some(_)))),
             Err(_) => false,
-        }
+        };
+        child_exited || !self.verified()
     }
 
     pub fn summary(&self) -> Result<serde_json::Value, u16> {
@@ -268,41 +283,39 @@ impl Engine {
     }
 
     /// GET an app endpoint with the app key, picking up a re-minted key once.
-    #[allow(clippy::result_large_err)] // ureq::Error, straight from ureq
+    /// The key is only sent after the program on the port proves it is our
+    /// engine; otherwise this fails like an unreachable engine (0).
     fn get_json(&self, path: &str, timeout_secs: u64) -> Result<serde_json::Value, u16> {
-        let call = |key: &str| {
-            ureq::get(&format!("{}{}", self.base_url, path))
+        let call = |key: &str| -> Result<serde_json::Value, u16> {
+            if !self.verified() {
+                return Err(0);
+            }
+            match ureq::get(&format!("{}{}", self.base_url, path))
                 .set("Authorization", &format!("Bearer {key}"))
                 .timeout(Duration::from_secs(timeout_secs))
                 .call()
+            {
+                Ok(r) => r.into_json().map_err(|_| 0),
+                Err(ureq::Error::Status(code, _)) => Err(code),
+                Err(_) => Err(0),
+            }
         };
         match call(&self.key()) {
-            Ok(r) => r.into_json().map_err(|_| 0),
-            Err(ureq::Error::Status(401, _)) | Err(ureq::Error::Status(403, _)) => {
+            Err(401) | Err(403) => {
                 // app.key may have been re-minted; pick up the new one.
                 let fresh = Self::read_key(&self.home).map_err(|_| 401u16)?;
                 if let Ok(mut k) = self.key.lock() {
                     *k = fresh.clone();
                 }
-                call(&fresh).map_err(|_| 401u16)?.into_json().map_err(|_| 0)
+                call(&fresh).map_err(|code| if code == 0 { 0 } else { 401 })
             }
-            Err(ureq::Error::Status(code, _)) => Err(code),
-            Err(_) => Err(0),
+            other => other,
         }
     }
 
     /// The desktop settings (`/v1/app/settings`): budget, mode, start at login.
     pub fn settings(&self) -> Result<serde_json::Value, u16> {
-        ureq::get(&format!("{}/v1/app/settings", self.base_url))
-            .set("Authorization", &format!("Bearer {}", self.key()))
-            .timeout(Duration::from_secs(5))
-            .call()
-            .map_err(|e| match e {
-                ureq::Error::Status(code, _) => code,
-                _ => 0,
-            })?
-            .into_json()
-            .map_err(|_| 0)
+        self.get_json("/v1/app/settings", 5)
     }
 
     /// Close the engine's stdin (it exits on EOF), then make sure it's gone.
@@ -321,5 +334,122 @@ impl Engine {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    const SECRET: &str = "launch-secret";
+
+    /// A program on a loopback port that answers `/health` like an engine.
+    /// `honest` holds engine.json's secret and proves it; otherwise it sends
+    /// a made-up proof. Counts requests that carried an Authorization header.
+    fn listener(honest: bool, identity_key: &'static str) -> (u16, Arc<AtomicUsize>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let auth = Arc::new(AtomicUsize::new(0));
+        let seen = auth.clone();
+        std::thread::spawn(move || {
+            for stream in l.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let mut buf = [0u8; 8192];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                if req.to_ascii_lowercase().contains("\nauthorization:") {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                }
+                let target = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let body = if let Some(q) = target.strip_prefix("/health/identity?challenge=") {
+                    let proof = if honest {
+                        use hmac::{Hmac, Mac};
+                        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(identity_key.as_bytes()).unwrap();
+                        mac.update(q.as_bytes());
+                        hex::encode(mac.finalize().into_bytes())
+                    } else {
+                        "00".repeat(32)
+                    };
+                    format!("{{\"proof\":\"{proof}\"}}")
+                } else {
+                    "{\"text\":\"ok\"}".to_string()
+                };
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+            }
+        });
+        (port, auth)
+    }
+
+    fn home(secret: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("orca-engine-test-{}", random_hex(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("engine.json"), format!("{{\"secret\":\"{secret}\"}}")).unwrap();
+        std::fs::write(dir.join("app.key"), "app-key-123").unwrap();
+        dir
+    }
+
+    /// An engine the app already trusts (as after a successful start), whose
+    /// port now belongs to `port`'s listener.
+    fn engine_on(port: u16, home: PathBuf) -> Engine {
+        Engine {
+            port,
+            base_url: base_url(port),
+            home,
+            key: Mutex::new("app-key-123".into()),
+            child: Mutex::new(None),
+            stdin: Mutex::new(None),
+        }
+    }
+
+    #[test]
+    fn an_impostor_on_the_port_never_gets_the_key() {
+        let (port, auth) = listener(false, SECRET);
+        let eng = engine_on(port, home(SECRET));
+        assert!(eng.summary().is_err());
+        assert!(eng.settings().is_err());
+        assert!(eng.diagnostics().is_err());
+        assert!(!eng.verified());
+        // A reused `orca up` that stopped: the port still answers /health,
+        // but the engine is gone.
+        assert!(eng.exited());
+        assert_eq!(auth.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn restarting_against_an_impostor_fails_without_sending_the_key() {
+        let (port, auth) = listener(false, SECRET);
+        let err = Engine::start_at(home(SECRET), port).err().expect("must refuse the impostor");
+        assert!(err.contains("Another program is using port"), "{err}");
+        assert_eq!(auth.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn our_engine_gets_the_key() {
+        let (port, auth) = listener(true, SECRET);
+        let eng = engine_on(port, home(SECRET));
+        assert!(eng.verified());
+        assert!(!eng.exited());
+        assert!(eng.summary().is_ok());
+        assert!(eng.settings().is_ok());
+        assert_eq!(auth.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn an_empty_secret_proves_nothing() {
+        // Anyone can compute an HMAC keyed with "".
+        let (port, auth) = listener(true, "");
+        let eng = engine_on(port, home(""));
+        assert!(!eng.verified());
+        assert!(eng.summary().is_err());
+        assert_eq!(auth.load(Ordering::SeqCst), 0);
     }
 }

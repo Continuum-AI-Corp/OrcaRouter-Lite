@@ -94,7 +94,11 @@ person on one computer:
 - **No impostors on the port.** `orca up` writes a per-launch secret to
   `engine.json` (0600). Before sending its key anywhere, the app and the CLI
   challenge the listener at `/health/identity` and check an HMAC of that
-  secret, so another program that grabs the port first gets nothing.
+  secret, so another program that grabs the port first gets nothing. The app
+  repeats the check before every request that carries the key and before it
+  opens or shows a window that holds it, not only at startup: if the engine
+  stops or crashes and another program takes the port, the app stops sending
+  the key, closes those windows, and only resumes with an engine that passes.
 - **No third-party scripts.** In desktop mode the interactive API docs (which
   load from a CDN) are switched off, and the app injects its key only into its
   own pages under `/desktop/`. Those pages may call only the app's own native

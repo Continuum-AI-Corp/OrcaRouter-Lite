@@ -47,6 +47,42 @@ fn engine(state: &AppState) -> Result<Arc<Engine>, String> {
     Err(state.error.lock().unwrap().clone().unwrap_or_else(|| "The Orca engine is still starting.".into()))
 }
 
+/// The windows that load the engine's pages and carry the app key.
+const ENGINE_WINDOWS: [&str; 3] = ["panel", "setup", "dashboard"];
+
+/// The program on the port no longer proves it is our engine (it stopped, or
+/// another program took the port): stop using this engine so the key goes
+/// nowhere, and close the windows that carry the key, so their pages stop
+/// sending it and a reload can't hand it to whatever serves the port now.
+fn forget_engine(app: &AppHandle, eng: &Arc<Engine>) {
+    let state = app.state::<AppState>();
+    {
+        let mut current = state.engine.lock().unwrap();
+        if current.as_ref().is_some_and(|c| Arc::ptr_eq(c, eng)) {
+            *current = None;
+        }
+    }
+    *state.error.lock().unwrap() = Some("The Orca engine stopped. Orca is restarting it.".into());
+    for label in ENGINE_WINDOWS {
+        if let Some(w) = app.get_webview_window(label) {
+            let _ = w.destroy();
+        }
+    }
+    // stop() can wait a few seconds for a child to exit; keep it off the caller.
+    let eng = eng.clone();
+    std::thread::spawn(move || eng.stop());
+}
+
+/// The engine, if it still proves it is ours; otherwise forget it.
+fn verified_engine(app: &AppHandle) -> Result<Arc<Engine>, String> {
+    let eng = engine(&app.state::<AppState>())?;
+    if eng.verified() {
+        return Ok(eng);
+    }
+    forget_engine(app, &eng);
+    Err(engine(&app.state::<AppState>()).err().unwrap_or_default())
+}
+
 /// Minutes east of UTC, the same convention the panel's JavaScript sends.
 pub fn tz_offset_minutes() -> i64 {
     i64::from(chrono::Local::now().offset().local_minus_utc()) / 60
@@ -96,7 +132,16 @@ fn panel(app: &AppHandle, toggle: bool) {
             return; // this click is the one that just closed the panel
         }
     }
-    let eng = match engine(&state) {
+    if toggle {
+        if let Some(w) = app.get_webview_window("panel") {
+            if w.is_visible().unwrap_or(false) {
+                let _ = w.hide();
+                return;
+            }
+        }
+    }
+    // Showing the panel makes its page talk to the engine with the key.
+    let eng = match verified_engine(app) {
         Ok(e) => e,
         Err(msg) => {
             let _ = app.notification().builder().title("Orca isn't ready yet").body(msg).show();
@@ -152,8 +197,7 @@ fn panel(app: &AppHandle, toggle: bool) {
 }
 
 fn open_window(app: &AppHandle, label: &str, path: &str, title: &str, size: (f64, f64), extra_init: &str) -> Result<(), String> {
-    let state = app.state::<AppState>();
-    let eng = engine(&state)?;
+    let eng = verified_engine(app)?;
     if let Some(w) = app.get_webview_window(label) {
         let _ = w.show();
         let _ = w.set_focus();
@@ -176,16 +220,16 @@ fn guard(window: &WebviewWindow) -> Result<(), String> {
     let state = window.app_handle().state::<AppState>();
     let eng = engine(&state)?;
     let url = window.url().map_err(|e| e.to_string())?;
-    if logic::is_app_page(url.as_str(), &eng.base_url) {
-        Ok(())
-    } else {
-        Err("Not allowed from this page.".into())
+    if !logic::is_app_page(url.as_str(), &eng.base_url) {
+        return Err("Not allowed from this page.".into());
     }
+    // The right URL is not enough: the page must come from our engine, not
+    // from another program that took the port.
+    verified_engine(window.app_handle()).map(|_| ())
 }
 
 fn dashboard_window(app: &AppHandle) -> Result<(), String> {
-    let state = app.state::<AppState>();
-    let eng = engine(&state)?;
+    let eng = verified_engine(app)?;
     // The dashboard reads its key from localStorage on the same origin.
     let seed = format!(
         "if (location.origin === {o}) {{ try {{ localStorage.setItem('orca-lite-api-key', {k}); }} catch (e) {{}} }}",
@@ -571,12 +615,15 @@ fn watch_notices(app: &AppHandle, summary: &serde_json::Value) {
     }
 }
 
-fn poll(app: AppHandle, mut eng: Arc<Engine>) {
+fn poll(app: AppHandle, eng: Arc<Engine>) {
+    // None once the engine is gone: nothing gets the key until a restart
+    // finds (or starts) an engine that proves it is ours.
+    let mut eng = Some(eng);
     let mut prev: Option<logic::Snapshot> = None;
     let mut failures = 0u32;
     let mut last_restart: Option<std::time::Instant> = None;
     loop {
-        let summary = eng.summary().ok();
+        let summary = eng.as_ref().and_then(|e| e.summary().ok());
         match summary.as_ref().and_then(logic::parse_summary) {
             Some(snap) => {
                 failures = 0;
@@ -598,14 +645,25 @@ fn poll(app: AppHandle, mut eng: Arc<Engine>) {
                     // Don't keep showing a number that may be stale.
                     set_tray(&app, "—", "OrcaRouter Lite: the engine isn't responding");
                 }
+                if eng.as_ref().is_some_and(|e| e.exited()) {
+                    if let Some(gone) = eng.take() {
+                        forget_engine(&app, &gone);
+                    }
+                }
                 let may_restart = last_restart.map_or(true, |t| t.elapsed() > Duration::from_secs(60));
-                if eng.exited() && may_restart {
+                if eng.is_none() && may_restart {
                     last_restart = Some(std::time::Instant::now());
-                    if let Ok(fresh) = Engine::start() {
-                        let fresh = Arc::new(fresh);
-                        *app.state::<AppState>().engine.lock().unwrap() = Some(fresh.clone());
-                        eng = fresh;
-                        failures = 0;
+                    let state = app.state::<AppState>();
+                    match Engine::start() {
+                        Ok(fresh) => {
+                            let fresh = Arc::new(fresh);
+                            *state.engine.lock().unwrap() = Some(fresh.clone());
+                            *state.error.lock().unwrap() = None;
+                            eng = Some(fresh);
+                            failures = 0;
+                        }
+                        // Shown when the user opens the panel.
+                        Err(msg) => *state.error.lock().unwrap() = Some(msg),
                     }
                 }
             }
