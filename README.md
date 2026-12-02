@@ -10,9 +10,7 @@ developer, and a self-hosted router for a whole team. MIT licensed.
 [![license](https://img.shields.io/badge/license-MIT-blue)](#license)
 
 <p>
-  <img src="docs/screenshots/desktop-panel.png" alt="The OrcaRouter Lite menu-bar panel: today's spend against a daily budget, connected coding agents and provider health" width="340">
-  <img src="docs/screenshots/desktop-setup.png" alt="First-run setup: detected coding agents, where requests go, and a daily budget" width="420">
-</p>
+  <img src="docs/screenshots/desktop-panel.png" alt="The OrcaRouter Lite menu-bar panel: today's spend against a daily budget, connected coding agents and provider health" width="340"></p>
 
 ## Works with
 
