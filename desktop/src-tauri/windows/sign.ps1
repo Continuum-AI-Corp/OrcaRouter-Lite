@@ -94,6 +94,12 @@ function Invoke-Setup {
   # The zip may wrap everything in one folder; find the jar wherever it is.
   $jar = Get-ChildItem $ToolDir -Recurse -Filter 'code_sign_tool-*.jar' | Select-Object -First 1
   if (-not $jar) { Fail 'code_sign_tool jar not found in the CodeSignTool download' }
+  # The zip holds jar\ and conf\ side by side, and CodeSignTool reads
+  # conf\code_sign_tool.properties relative to its working directory, which is
+  # therefore the jar folder's parent (Invoke-ESigner). Check that here, so a
+  # changed layout fails before anything is sent to the signer.
+  $conf = Join-Path $jar.Directory.Parent.FullName 'conf\code_sign_tool.properties'
+  if (-not (Test-Path $conf)) { Fail "CodeSignTool layout changed: $conf not found next to $($jar.Directory.Name)\" }
   Write-Host "CodeSignTool $CodeSignToolVersion ready: $($jar.FullName)"
 }
 
