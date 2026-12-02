@@ -123,6 +123,31 @@ def test_every_artifact_carries_the_same_version():
     assert py == tauri == cargo == npm, f"pyproject {py}, tauri {tauri}, cargo {cargo}, npm {npm}"
 
 
+def test_desktop_signing_secrets_reach_only_reviewed_release_jobs():
+    # Every signing secret is an environment secret of desktop-release, read
+    # only on release tags by a job that declares that environment, and the
+    # actions in such a job are pinned to commits. A repository secret, or a
+    # job that reads one without the environment, would let a modified workflow
+    # at a pushed tag read the key without any reviewer being asked.
+    wf = yaml.safe_load((ROOT / ".github" / "workflows" / "desktop.yml").read_text(encoding="utf-8"))
+    signing = re.compile(r"secrets\.(ES_\w+|TAURI_SIGNING_\w+|APPLE_\w+)")
+    readers = 0
+    for name, job in wf["jobs"].items():
+        text = yaml.safe_dump(job)
+        if not signing.search(text):
+            continue
+        readers += 1
+        assert job.get("environment") == "${{ startsWith(github.ref, 'refs/tags/v') && 'desktop-release' || '' }}", name
+        for step in job["steps"]:
+            for value in (step.get("env") or {}).values():
+                if signing.search(str(value)):
+                    assert str(value).startswith("${{ ") and "startsWith(github.ref, 'refs/tags/v')" in str(value), value
+            uses = str(step.get("uses", ""))
+            if uses:
+                assert re.fullmatch(r"[^@]+@[0-9a-f]{40}", uses), f"{name}: {uses} is not pinned to a commit"
+    assert readers == 1
+
+
 def test_mac_builds_without_apple_secrets_are_ad_hoc_signed_and_verified():
     # Apple silicon refuses to open an unsigned app at all ("damaged"); an
     # ad-hoc signature turns that into the usual unidentified-developer

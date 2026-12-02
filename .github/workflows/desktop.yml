@@ -19,18 +19,36 @@ name: desktop
 # rerun of a tag spends 4 more. Pull requests sign the same files with a
 # throwaway self-signed certificate and never reach eSigner.
 #
-# One-time setup by a repository admin:
+# EVERY SIGNING SECRET LIVES IN THE desktop-release ENVIRONMENT, never in
+# repository secrets. A repository secret is readable by any workflow in the
+# repository, including a modified copy of this file on an unmerged branch that
+# a tag points at, and that copy would simply not declare the environment, so
+# its reviewers would never be asked. An environment secret is released only to
+# a job that declares the environment and passes the rules set in repository
+# settings, which no workflow file can change. That covers the eSigner
+# credentials, the updater signing key (whoever holds it can ship an update
+# every installed app accepts) and the Apple certificate.
+#
+# One-time setup by a repository admin (RELEASING.md has the details):
 #   1. Settings → Environments → New environment "desktop-release":
 #      - Required reviewers: the release owners.
 #      - Deployment branches and tags: "Selected" → tag pattern "v*" only.
-#      - Environment secrets (NOT repository secrets; a repository secret is
-#        readable by any workflow, including one on an unmerged branch a tag
-#        points at): ES_USERNAME, ES_PASSWORD, ES_CREDENTIAL_ID, ES_TOTP_SECRET,
-#        the same four values OrcaRouter-O2's connect-release environment holds.
+#      - Environment secrets: ES_USERNAME, ES_PASSWORD, ES_CREDENTIAL_ID,
+#        ES_TOTP_SECRET (the same four values OrcaRouter-O2's connect-release
+#        environment holds), TAURI_SIGNING_PRIVATE_KEY,
+#        TAURI_SIGNING_PRIVATE_KEY_PASSWORD, and the APPLE_* secrets if used.
+#   2. Repository variable TAURI_UPDATER_PUBKEY (public, not a secret).
+#   3. A tag ruleset that lets only the release owners create v* tags.
 #   CodeSignTool is pinned by SHA-256 in sign.ps1; upgrading it means a new
 #   version AND a new hash (RELEASING.md).
-# A tag build without the secrets fails at "Windows signing" instead of shipping an
-# unsigned installer.
+# All four installer builds of a release tag enter the environment, so a release
+# waits for one approval (the reviewer approves the four jobs together). A tag
+# build without the eSigner secrets fails at "Windows signing" instead of
+# shipping an unsigned installer.
+#
+# Actions in the jobs that hold a signing secret or can write to the release are
+# pinned to commit SHAs (the tag each came from is in the comment): a tag can be
+# moved, and a moved action in those jobs could read the key.
 
 on:
   push:
@@ -65,8 +83,8 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
       - name: view logic (node --test)
@@ -76,8 +94,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: desktop/src-tauri
       - name: dev sidecar stand-in (tauri-build checks externalBin exists)
@@ -106,22 +124,23 @@ jobs:
           - { name: Linux, os: ubuntu-22.04 }
           - { name: Windows, os: windows-2022 }
     runs-on: ${{ matrix.os }}
-    # Only the Windows build of a release tag enters the reviewed environment
-    # that holds the eSigner secrets; every other build runs without one.
-    environment: ${{ (startsWith(github.ref, 'refs/tags/v') && matrix.os == 'windows-2022') && 'desktop-release' || '' }}
+    # Release tags enter the reviewed environment that holds every signing
+    # secret (see the header); pull requests and manual runs never do, so they
+    # get no secrets and sign with throwaway keys.
+    environment: ${{ startsWith(github.ref, 'refs/tags/v') && 'desktop-release' || '' }}
     timeout-minutes: 75
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: desktop/src-tauri
       - name: system libraries for Tauri
@@ -177,17 +196,18 @@ jobs:
           ORCA_E2E_ENGINE=$(ls "$PWD"/desktop/src-tauri/binaries/orca-engine-*) PYTHONPATH=. \
             python -m pytest -p no:cacheprovider -q tests/e2e
       # Signing secrets are exported only when they exist, so forks and
-      # unsigned builds don't hand Tauri empty values to try to use.
+      # unsigned builds don't hand Tauri empty values to try to use. They come
+      # from the desktop-release environment, so only release tags have them.
       - name: macOS signing identity (when configured)
         if: runner.os == 'macOS'
         shell: bash
         env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_CERTIFICATE: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_CERTIFICATE || '' }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
+          APPLE_SIGNING_IDENTITY: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_SIGNING_IDENTITY || '' }}
+          APPLE_ID: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_ID || '' }}
+          APPLE_PASSWORD: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_PASSWORD || '' }}
+          APPLE_TEAM_ID: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_TEAM_ID || '' }}
         run: |
           for v in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
             if [ -n "${!v}" ]; then
@@ -200,21 +220,25 @@ jobs:
           if [ -z "$APPLE_SIGNING_IDENTITY" ]; then
             echo "APPLE_SIGNING_IDENTITY=-" >> "$GITHUB_ENV"
           fi
+      # Installed on its own, before any step holds a secret, so no package's
+      # install script runs next to the updater key.
+      - name: desktop npm packages
+        working-directory: desktop
+        run: npm ci
       # In-app updates: a tagged release builds them in only with the real
-      # signing key (secret TAURI_SIGNING_PRIVATE_KEY, optional
-      # TAURI_SIGNING_PRIVATE_KEY_PASSWORD, and the public key in the
-      # repository variable TAURI_UPDATER_PUBKEY). Pull requests sign with a
-      # throwaway key so the whole updater path is built and checked; their
-      # artifacts are never published.
+      # signing key (desktop-release environment secrets
+      # TAURI_SIGNING_PRIVATE_KEY and optional TAURI_SIGNING_PRIVATE_KEY_PASSWORD,
+      # and the public key in the repository variable TAURI_UPDATER_PUBKEY).
+      # Pull requests sign with a throwaway key so the whole updater path is
+      # built and checked; their artifacts are never published.
       - name: updater signing key
         working-directory: desktop
         shell: bash
         env:
-          SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          SIGNING_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          SIGNING_KEY: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+          SIGNING_KEY_PASSWORD: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
           UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
         run: |
-          npm ci
           pub="$RUNNER_TEMP/updater.pub"
           if [ -n "$SIGNING_KEY" ] && [ -n "$UPDATER_PUBKEY" ]; then
             printf '%s' "$UPDATER_PUBKEY" > "$pub"
@@ -238,10 +262,10 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         env:
-          ES_USERNAME: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.ES_USERNAME || '' }}
-          ES_PASSWORD: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.ES_PASSWORD || '' }}
-          ES_CREDENTIAL_ID: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.ES_CREDENTIAL_ID || '' }}
-          ES_TOTP_SECRET: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.ES_TOTP_SECRET || '' }}
+          ES_USERNAME: ${{ (startsWith(github.ref, 'refs/tags/v') && matrix.os == 'windows-2022') && secrets.ES_USERNAME || '' }}
+          ES_PASSWORD: ${{ (startsWith(github.ref, 'refs/tags/v') && matrix.os == 'windows-2022') && secrets.ES_PASSWORD || '' }}
+          ES_CREDENTIAL_ID: ${{ (startsWith(github.ref, 'refs/tags/v') && matrix.os == 'windows-2022') && secrets.ES_CREDENTIAL_ID || '' }}
+          ES_TOTP_SECRET: ${{ (startsWith(github.ref, 'refs/tags/v') && matrix.os == 'windows-2022') && secrets.ES_TOTP_SECRET || '' }}
         run: |
           $script = (Join-Path $env:GITHUB_WORKSPACE 'desktop/src-tauri/windows/sign.ps1').Replace('\', '/')
           if ($env:GITHUB_REF.StartsWith('refs/tags/v')) {
@@ -264,12 +288,12 @@ jobs:
         working-directory: desktop
         shell: bash
         env:
-          # sign.ps1 runs inside `tauri build`; only a release tag hands it the
-          # eSigner secrets (from the desktop-release environment).
-          ES_USERNAME: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.ES_USERNAME || '' }}
-          ES_PASSWORD: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.ES_PASSWORD || '' }}
-          ES_CREDENTIAL_ID: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.ES_CREDENTIAL_ID || '' }}
-          ES_TOTP_SECRET: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.ES_TOTP_SECRET || '' }}
+          # sign.ps1 runs inside `tauri build`; only the Windows build of a
+          # release tag gets the eSigner secrets (desktop-release environment).
+          ES_USERNAME: ${{ (startsWith(github.ref, 'refs/tags/v') && matrix.os == 'windows-2022') && secrets.ES_USERNAME || '' }}
+          ES_PASSWORD: ${{ (startsWith(github.ref, 'refs/tags/v') && matrix.os == 'windows-2022') && secrets.ES_PASSWORD || '' }}
+          ES_CREDENTIAL_ID: ${{ (startsWith(github.ref, 'refs/tags/v') && matrix.os == 'windows-2022') && secrets.ES_CREDENTIAL_ID || '' }}
+          ES_TOTP_SECRET: ${{ (startsWith(github.ref, 'refs/tags/v') && matrix.os == 'windows-2022') && secrets.ES_TOTP_SECRET || '' }}
         run: |
           args=()
           if [ -n "$UPDATER_CONFIG" ]; then args+=(--config "$UPDATER_CONFIG"); fi
@@ -338,13 +362,13 @@ jobs:
           esac
           ls -la updater
           test -n "$(ls updater/*.sig)" || { echo "::error::no updater signature was produced"; exit 1; }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: env.UPDATER_CONFIG != ''
         with:
           name: orcarouter-lite-updater-${{ matrix.os }}
           path: updater/
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: orcarouter-lite-${{ matrix.os }}
           path: |
@@ -377,8 +401,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: orcarouter-lite-updater-*
           path: updater
@@ -409,8 +433,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: orcarouter-lite-macos-*
           path: dmgs

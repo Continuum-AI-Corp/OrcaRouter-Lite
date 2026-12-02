@@ -98,7 +98,9 @@ this change.
 ### 4. macOS signing and notarisation
 
 Without these the `.dmg` is built unsigned and Gatekeeper warns on first open.
-Add repository secrets (Settings → Secrets and variables → Actions):
+Add them as **environment secrets of `desktop-release`** (Settings →
+Environments → desktop-release; see section 7 for the environment itself), not
+as repository secrets:
 
 | Secret | What it is |
 |---|---|
@@ -107,7 +109,8 @@ Add repository secrets (Settings → Secrets and variables → Actions):
 | `APPLE_SIGNING_IDENTITY` | e.g. `Developer ID Application: Continuum AI Corp (TEAMID)` |
 | `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` | notarisation: Apple ID, an app-specific password, the team ID |
 
-The workflow exports them only when set, so forks keep building unsigned.
+The workflow exports them only when set and only on release tags, so pull
+requests and forks keep building ad-hoc signed.
 `desktop/src-tauri/Entitlements.plist` carries the hardened-runtime exceptions
 the bundled Python engine needs.
 
@@ -158,11 +161,14 @@ One-time setup by a repository admin:
 
 1. **Environment.** Settings → Environments → New environment
    `desktop-release`, with required reviewers (the release owners) and
-   deployment tags limited to `v*`. Only the Windows build of a release tag
-   uses it, so every release waits for one approval before signing.
+   deployment tags limited to `v*`. All four installer builds of a release tag
+   use it, so every release waits for one approval (approve the four jobs
+   together) before anything is signed. It holds every signing secret: these
+   four, the updater key (section 8) and the Apple secrets (section 4).
 2. **Environment secrets** of `desktop-release` (not repository secrets, which
-   any workflow can read, including one on an unmerged branch a tag points at),
-   the same four values as OrcaRouter-O2's `connect-release` environment:
+   any workflow can read, including a modified copy of the workflow on an
+   unmerged branch a tag points at, which would skip the reviewers), the same
+   four values as OrcaRouter-O2's `connect-release` environment:
 
    | Secret | What it is |
    |---|---|
@@ -205,10 +211,12 @@ updater's signing key once, on a trusted machine:
 cd desktop && npx tauri signer generate -w ~/.tauri/orcarouter-lite.key
 ```
 
-Then add the private key as the secret `TAURI_SIGNING_PRIVATE_KEY` (the file's
-contents), its password as `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, and the
-contents of the `.pub` file as the repository **variable**
-`TAURI_UPDATER_PUBKEY`. Tagged releases then build the public key into the
+Then add the private key as the `desktop-release` **environment secret**
+`TAURI_SIGNING_PRIVATE_KEY` (the file's contents) and its password as
+`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, never as repository secrets: whoever holds
+this key can ship an update every installed app accepts, and replacing it means
+every user reinstalls. Add the contents of the `.pub` file as the repository
+**variable** `TAURI_UPDATER_PUBKEY` (it is public). Tagged releases then build the public key into the
 app, sign each platform's update, and attach `latest.json`; the app fetches it
 from `releases/latest/download/latest.json` and refuses anything not signed by
 that key. Keep the private key backed up: losing it means shipped apps can't

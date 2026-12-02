@@ -84,7 +84,8 @@ cd desktop && npx tauri build             # → src-tauri/target/release/bundle/
 The [`desktop` workflow](../.github/workflows/desktop.yml) does this on macOS
 (Apple silicon and Intel), Linux and Windows for every `v*` tag, smoke-tests the
 frozen engine, and attaches the installers to the GitHub release. macOS builds
-are signed and notarised when the `APPLE_*` repository secrets are set.
+are signed and notarised when the `APPLE_*` secrets are set in the
+`desktop-release` environment (see [RELEASING.md](../RELEASING.md)).
 
 On Intel Macs `cryptography` has no prebuilt wheel, so the workflow builds it
 from source with OpenSSL linked statically and fails if the result links a
