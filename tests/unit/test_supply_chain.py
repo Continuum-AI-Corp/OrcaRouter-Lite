@@ -98,10 +98,12 @@ def test_security_policy_exists_and_is_linked_from_the_readme():
 def test_signing_and_sbom_actions_are_pinned_to_commits():
     # These run with id-token and packages: write, so a moved tag could sign
     # or push anything: pin them to full commit SHAs.
-    sensitive = ("sigstore/cosign-installer@", "anchore/sbom-action@", "actions/attest-sbom@")
-    for step in _release_steps():
+    # Every other action in the release jobs shares those tokens (and the PyPI
+    # OIDC identity), so the same goes for all of them, in every release job.
+    wf = yaml.safe_load((ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8"))
+    for step in (s for job in wf["jobs"].values() for s in job.get("steps", [])):
         uses = str(step.get("uses", ""))
-        if uses.startswith(sensitive):
+        if uses:
             assert re.fullmatch(r"[^@]+@[0-9a-f]{40}", uses), f"{uses} is not pinned to a commit"
 
 
