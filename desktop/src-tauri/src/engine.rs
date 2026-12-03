@@ -88,33 +88,65 @@ fn random_hex(bytes: usize) -> String {
     hex::encode(h.finalize())[..bytes * 2].to_string()
 }
 
+/// What the program on the port said when challenged for engine.json's secret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Identity {
+    /// It proved it holds the secret: our engine.
+    Ours,
+    /// No answer in time. Maybe busy or just woken from sleep, maybe hung:
+    /// not proof of anything, so the key is withheld but nothing is torn down.
+    NoAnswer,
+    /// Nothing is listening on the port.
+    Gone,
+    /// Something answered without the proof (another program took the port),
+    /// or there is no secret to check it against.
+    NotOurs,
+}
+
 /// Ask whoever owns the port to prove it holds engine.json's secret.
-pub fn verify_engine(home: &std::path::Path, port: u16) -> Result<(), String> {
-    let info: serde_json::Value = std::fs::read_to_string(home.join("engine.json"))
+pub fn check_identity(home: &std::path::Path, port: u16) -> Identity {
+    let secret = std::fs::read_to_string(home.join("engine.json"))
         .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .ok_or_else(|| format!("{} is missing; the engine on port {port} wasn't started by Orca.", home.join("engine.json").display()))?;
-    let secret = info.get("secret").and_then(|s| s.as_str()).unwrap_or_default();
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.get("secret").and_then(|s| s.as_str()).map(str::to_string))
+        .unwrap_or_default();
     if secret.is_empty() {
-        // Anyone can compute an HMAC with an empty key.
-        return Err(format!("{} has no secret; the engine on port {port} wasn't started by Orca.", home.join("engine.json").display()));
+        // Missing, or empty: anyone can compute an HMAC with an empty key.
+        return Identity::NotOurs;
     }
     let challenge = random_hex(16);
-    let proof = ureq::get(&format!("{}/health/identity", base_url(port)))
+    let resp = ureq::get(&format!("{}/health/identity", base_url(port)))
         .query("challenge", &challenge)
         .timeout(Duration::from_secs(3))
-        .call()
-        .ok()
-        .and_then(|r| r.into_json::<serde_json::Value>().ok())
-        .and_then(|v| v.get("proof").and_then(|p| p.as_str()).map(str::to_string))
-        .unwrap_or_default();
-    if crate::logic::verify_proof(secret, &challenge, &proof) {
-        Ok(())
+        .call();
+    let proof = match resp {
+        Ok(r) => r
+            .into_json::<serde_json::Value>()
+            .ok()
+            .and_then(|v| v.get("proof").and_then(|p| p.as_str()).map(str::to_string))
+            .unwrap_or_default(),
+        Err(ureq::Error::Status(..)) => String::new(),
+        Err(ureq::Error::Transport(t)) if t.kind() == ureq::ErrorKind::ConnectionFailed => return Identity::Gone,
+        Err(_) => return Identity::NoAnswer,
+    };
+    if crate::logic::verify_proof(&secret, &challenge, &proof) {
+        Identity::Ours
     } else {
-        Err(format!(
-            "Another program is using port {port}, so Orca didn't start its engine there. \
-             Quit that program, or set ORCA_PORT to a free port, and reopen Orca."
-        ))
+        Identity::NotOurs
+    }
+}
+
+/// `check_identity`, as the error the user sees when it isn't our engine.
+pub fn verify_engine(home: &std::path::Path, port: u16) -> Result<(), String> {
+    match check_identity(home, port) {
+        Identity::Ours => Ok(()),
+        Identity::NoAnswer => Err(format!(
+            "The program on port {port} didn't answer in time, so Orca didn't use it. Try again in a moment."
+        )),
+        Identity::Gone => Err(format!("Nothing is answering on port {port}.")),
+        Identity::NotOurs => Err(format!(
+            "Another program is using port {port}, so Orca didn't start its engine there.              Quit that program, or set ORCA_PORT to a free port, and reopen Orca."
+        )),
     }
 }
 
@@ -220,21 +252,37 @@ impl Engine {
         self.key.lock().map(|k| k.clone()).unwrap_or_default()
     }
 
-    /// Does the program on the port still prove it is our engine?
-    pub fn verified(&self) -> bool {
-        verify_engine(&self.home, self.port).is_ok()
+    /// What the program on the port says when challenged.
+    pub fn identity(&self) -> Identity {
+        check_identity(&self.home, self.port)
     }
 
-    /// Is the engine gone: one we started exited, or whatever is on the port
-    /// now (an `orca up` we reused that was stopped, or another program that
-    /// took the port) can't prove it is ours? Answering `/health` is not
-    /// enough, since any program can.
-    pub fn exited(&self) -> bool {
+    /// Does the program on the port still prove it is our engine? The key is
+    /// only ever sent when it does.
+    pub fn verified(&self) -> bool {
+        self.identity() == Identity::Ours
+    }
+
+    /// The engine as the poll sees it: `Gone` when one we started exited,
+    /// nothing listens on the port any more, or whatever is there (another
+    /// program that took the port) can't prove it is ours. Answering `/health`
+    /// is not enough, since any program can. An engine that is merely slow to
+    /// answer is `NoAnswer`, not gone.
+    pub fn liveness(&self) -> Identity {
         let child_exited = match self.child.lock() {
             Ok(mut c) => c.as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(Some(_)))),
             Err(_) => false,
         };
-        child_exited || !self.verified()
+        match self.identity() {
+            _ if child_exited => Identity::Gone,
+            Identity::NotOurs => Identity::Gone,
+            other => other,
+        }
+    }
+
+    /// Is the engine definitely gone (see `liveness`)?
+    pub fn exited(&self) -> bool {
+        self.liveness() == Identity::Gone
     }
 
     pub fn summary(&self) -> Result<serde_json::Value, u16> {
@@ -441,6 +489,52 @@ mod tests {
         assert!(eng.summary().is_ok());
         assert!(eng.settings().is_ok());
         assert_eq!(auth.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_slow_engine_is_not_taken_for_gone_but_gets_no_key() {
+        // Accepts connections and reads the request, but answers too late.
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let auth = Arc::new(AtomicUsize::new(0));
+        let seen = auth.clone();
+        std::thread::spawn(move || {
+            for stream in l.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let seen = seen.clone();
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 8192];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    if String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase().contains("
+authorization:") {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                    }
+                    std::thread::sleep(Duration::from_secs(5));
+                });
+            }
+        });
+        let eng = engine_on(port, home(SECRET));
+        assert_eq!(eng.identity(), Identity::NoAnswer);
+        assert!(!eng.verified());
+        assert!(!eng.exited(), "a late answer must not count as a dead engine");
+        assert!(eng.summary().is_err());
+        assert_eq!(auth.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn nothing_listening_is_gone() {
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let eng = engine_on(port, home(SECRET));
+        assert_eq!(eng.identity(), Identity::Gone);
+        assert!(eng.exited());
+    }
+
+    #[test]
+    fn an_impostor_is_not_ours_and_counts_as_gone() {
+        let (port, _) = listener(false, SECRET);
+        let eng = engine_on(port, home(SECRET));
+        assert_eq!(eng.identity(), Identity::NotOurs);
+        assert_eq!(eng.liveness(), Identity::Gone);
     }
 
     #[test]

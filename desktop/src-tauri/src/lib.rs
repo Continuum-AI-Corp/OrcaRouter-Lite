@@ -13,7 +13,7 @@ mod login_item;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use engine::Engine;
+use engine::{Engine, Identity};
 use tauri::ipc::CapabilityBuilder;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -26,6 +26,9 @@ use tauri_plugin_positioner::{Position, WindowExt};
 
 const TRAY_ID: &str = "orca";
 const POLL: Duration = Duration::from_secs(20);
+/// Polls in a row the engine may fail to answer its identity challenge
+/// before the app treats it as hung and restarts it (about a minute).
+const HUNG_POLLS: u32 = 3;
 
 #[derive(Default)]
 struct AppState {
@@ -73,14 +76,21 @@ fn forget_engine(app: &AppHandle, eng: &Arc<Engine>) {
     std::thread::spawn(move || eng.stop());
 }
 
-/// The engine, if it still proves it is ours; otherwise forget it.
+/// The engine, if it still proves it is ours. If it is gone (or another
+/// program has the port), forget it. If it is only slow to answer, refuse this
+/// time and leave it running: one late answer is no reason to kill the engine
+/// and the agents' requests going through it. The poll decides when an engine
+/// that keeps not answering is hung.
 fn verified_engine(app: &AppHandle) -> Result<Arc<Engine>, String> {
     let eng = engine(&app.state::<AppState>())?;
-    if eng.verified() {
-        return Ok(eng);
+    match eng.liveness() {
+        Identity::Ours => Ok(eng),
+        Identity::NoAnswer => Err("The Orca engine is busy. Try again in a moment.".into()),
+        Identity::Gone | Identity::NotOurs => {
+            forget_engine(app, &eng);
+            Err(engine(&app.state::<AppState>()).err().unwrap_or_default())
+        }
     }
-    forget_engine(app, &eng);
-    Err(engine(&app.state::<AppState>()).err().unwrap_or_default())
 }
 
 /// Minutes east of UTC, the same convention the panel's JavaScript sends.
@@ -648,12 +658,14 @@ fn poll(app: AppHandle, eng: Arc<Engine>) {
     let mut eng = Some(eng);
     let mut prev: Option<logic::Snapshot> = None;
     let mut failures = 0u32;
+    let mut unanswered = 0u32;
     let mut last_restart: Option<std::time::Instant> = None;
     loop {
         let summary = eng.as_ref().and_then(|e| e.summary().ok());
         match summary.as_ref().and_then(logic::parse_summary) {
             Some(snap) => {
                 failures = 0;
+                unanswered = 0;
                 let title = logic::tray_title(&snap);
                 set_tray(&app, &title, &format!("OrcaRouter Lite · {title} today"));
                 for alert in logic::alerts(prev.as_ref(), &snap) {
@@ -672,7 +684,21 @@ fn poll(app: AppHandle, eng: Arc<Engine>) {
                     // Don't keep showing a number that may be stale.
                     set_tray(&app, "—", "OrcaRouter Lite: the engine isn't responding");
                 }
-                if eng.as_ref().is_some_and(|e| e.exited()) {
+                // Gone: forget it now. Not answering: only after HUNG_POLLS
+                // polls in a row, so a busy or just-woken engine isn't killed.
+                let gone = match eng.as_ref().map(|e| e.liveness()) {
+                    Some(Identity::Gone | Identity::NotOurs) => true,
+                    Some(Identity::NoAnswer) => {
+                        unanswered += 1;
+                        unanswered >= HUNG_POLLS
+                    }
+                    Some(Identity::Ours) | None => {
+                        unanswered = 0;
+                        false
+                    }
+                };
+                if gone {
+                    unanswered = 0;
                     if let Some(gone) = eng.take() {
                         forget_engine(&app, &gone);
                     }

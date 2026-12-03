@@ -100,7 +100,9 @@ person on one computer:
   check first, and before it opens or shows a window that holds the key, not
   only at startup: if the engine stops or crashes and another program takes
   the port, the app stops sending the key, closes those windows, and only
-  resumes with an engine that passes.
+  resumes with an engine that passes. An engine that is only slow to answer
+  gets no key until it does, but is left running; the app restarts it only
+  after it has failed to answer for about a minute.
 - **No third-party scripts.** In desktop mode the interactive API docs (which
   load from a CDN) are switched off, and the app injects its key only into its
   own pages under `/desktop/`. Those pages may call only the app's own native
