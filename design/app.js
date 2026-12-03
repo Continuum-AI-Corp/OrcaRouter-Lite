@@ -156,7 +156,23 @@ function percentile(values, pct) {
 }
 
 /* ─────────────── HTTP ─────────────── */
+// In the Orca desktop app, ask the app to check the engine's identity before
+// each request that carries the key, so the key is not sent if another
+// program took the port. Calls made while a check is in flight share it.
+let engineCheck = null;
+async function verifyEngine() {
+  const invoke = window.__TAURI__?.core?.invoke;
+  if (!invoke || !state.apiKey) return;
+  if (!engineCheck) {
+    engineCheck = Promise.resolve()
+      .then(() => invoke("verify_engine"))
+      .finally(() => { engineCheck = null; });
+  }
+  await engineCheck;
+}
+
 async function api(path, opts = {}) {
+  await verifyEngine();
   const headers = { "Content-Type": "application/json", ...(opts.headers || {}) };
   if (state.apiKey) headers["Authorization"] = `Bearer ${state.apiKey}`;
   const r = await fetch(path, { ...opts, headers });
@@ -974,6 +990,7 @@ async function loadQuality() {
 async function detectDesktop() {
   if (state.desktop !== null) return state.desktop;
   try {
+    await verifyEngine();
     const r = await fetch("/v1/app/benchmark-key", { headers: state.apiKey ? { Authorization: `Bearer ${state.apiKey}` } : {} });
     state.desktop = r.status !== 404;
   } catch {

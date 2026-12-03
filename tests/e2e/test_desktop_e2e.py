@@ -506,6 +506,29 @@ def test_8_the_budget_stop_pauses_agents(stack):
         assert _app(stack, "PUT", "/v1/app/settings", json={"daily_budget_cents": None, "budget_mode": "alert"}).status_code == 200
 
 
+def test_8b_a_stream_that_opts_out_of_usage_is_still_billed(stack):
+    # stream_options.include_usage=false used to log the request at $0, so it
+    # never counted toward the daily budget or the agent's cap.
+    def spent():
+        summary = _app(stack, "GET", "/v1/app/summary?tz_offset_minutes=0").json()
+        return next(a["today_microcents"] for a in summary["agents"] if a["id"] == "opencode")
+
+    before = spent()
+    base, key, model = _opencode(stack["home"])
+    with httpx.stream("POST", f"{base}/chat/completions", headers={"Authorization": f"Bearer {key}"}, timeout=60,
+                      json={"model": model, "stream": True, "stream_options": {"include_usage": False},
+                            "messages": [{"role": "user", "content": "ping"}]}) as r:
+        assert r.status_code == 200
+        frames = [json.loads(line[len("data: "):]) for line in r.iter_lines()
+                  if line.startswith("data: ") and line != "data: [DONE]"]
+    assert "".join(c["delta"].get("content") or "" for f in frames for c in f["choices"]) == "pong"
+    assert not any("usage" in f for f in frames)  # the client still gets the stream it asked for
+    deadline = time.time() + 10
+    while spent() == before and time.time() < deadline:
+        time.sleep(0.2)
+    assert spent() > before
+
+
 def test_9_disconnect_restores_every_file_and_revokes_the_keys(stack):
     home = stack["home"]
     old_keys = [_claude(home)[1], _codex(home)[1], _opencode(home)[1]]

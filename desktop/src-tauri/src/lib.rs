@@ -13,7 +13,7 @@ mod login_item;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use engine::Engine;
+use engine::{Engine, Identity};
 use tauri::ipc::CapabilityBuilder;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -26,6 +26,9 @@ use tauri_plugin_positioner::{Position, WindowExt};
 
 const TRAY_ID: &str = "orca";
 const POLL: Duration = Duration::from_secs(20);
+/// Polls in a row the engine may fail to answer its identity challenge
+/// before the app treats it as hung and restarts it (about a minute).
+const HUNG_POLLS: u32 = 3;
 
 #[derive(Default)]
 struct AppState {
@@ -47,30 +50,99 @@ fn engine(state: &AppState) -> Result<Arc<Engine>, String> {
     Err(state.error.lock().unwrap().clone().unwrap_or_else(|| "The Orca engine is still starting.".into()))
 }
 
+/// The windows that load the engine's pages and carry the app key.
+const ENGINE_WINDOWS: [&str; 3] = ["panel", "setup", "dashboard"];
+
+/// The program on the port no longer proves it is our engine (it stopped, or
+/// another program took the port): stop using this engine so the key goes
+/// nowhere, and close the windows that carry the key, so their pages stop
+/// sending it and a reload can't hand it to whatever serves the port now
+/// (`may_load` also refuses such a reload while the windows are closing).
+fn forget_engine(app: &AppHandle, eng: &Arc<Engine>) {
+    let state = app.state::<AppState>();
+    {
+        let mut current = state.engine.lock().unwrap();
+        if current.as_ref().is_some_and(|c| Arc::ptr_eq(c, eng)) {
+            *current = None;
+        }
+    }
+    *state.error.lock().unwrap() = Some("The Orca engine stopped. Orca is restarting it.".into());
+    for label in ENGINE_WINDOWS {
+        if let Some(w) = app.get_webview_window(label) {
+            let _ = w.destroy();
+        }
+    }
+    // stop() can wait a few seconds for a child to exit; keep it off the caller.
+    let eng = eng.clone();
+    std::thread::spawn(move || eng.stop());
+}
+
+/// The engine, if it still proves it is ours. If it is gone (or another
+/// program has the port), forget it. If it is only slow to answer, refuse this
+/// time and leave it running: one late answer is no reason to kill the engine
+/// and the agents' requests going through it. The poll decides when an engine
+/// that keeps not answering is hung.
+fn verified_engine(app: &AppHandle) -> Result<Arc<Engine>, String> {
+    let eng = engine(&app.state::<AppState>())?;
+    match eng.liveness() {
+        Identity::Ours => Ok(eng),
+        Identity::NoAnswer => Err("The Orca engine is busy. Try again in a moment.".into()),
+        Identity::Gone | Identity::NotOurs => {
+            forget_engine(app, &eng);
+            Err(engine(&app.state::<AppState>()).err().unwrap_or_default())
+        }
+    }
+}
+
 /// Minutes east of UTC, the same convention the panel's JavaScript sends.
 pub fn tz_offset_minutes() -> i64 {
     i64::from(chrono::Local::now().offset().local_minus_utc()) / 60
+}
+
+/// May a window built for `eng` load a page now? The init script hands the
+/// key to every page it loads from the engine's origin, so each load (a
+/// reload, or the panel moving to setup) is checked like a request: only from
+/// this same engine, and only while it still proves it is ours.
+fn may_load(app: &AppHandle, eng: &Arc<Engine>) -> bool {
+    let current = app.state::<AppState>().engine.lock().unwrap().clone();
+    if !current.is_some_and(|c| Arc::ptr_eq(&c, eng)) {
+        return false;
+    }
+    match eng.liveness() {
+        Identity::Ours => true,
+        Identity::NoAnswer => false,
+        Identity::Gone | Identity::NotOurs => {
+            // This runs inside the window's own navigation callback; close
+            // the windows from another thread.
+            let (app, eng) = (app.clone(), eng.clone());
+            std::thread::spawn(move || forget_engine(&app, &eng));
+            false
+        }
+    }
 }
 
 /// Inject the app key and refuse to navigate anywhere but the engine.
 fn engine_window<'a>(
     app: &'a AppHandle,
     label: &str,
-    eng: &Engine,
+    eng: &Arc<Engine>,
     path: &str,
     init: String,
 ) -> tauri::Result<WebviewWindowBuilder<'a, tauri::Wry, AppHandle>> {
     let url = format!("{}{}", eng.base_url, path);
     let origin = eng.base_url.clone();
     let app2 = app.clone();
+    let eng2 = eng.clone();
     Ok(WebviewWindowBuilder::new(app, label, WebviewUrl::External(url.parse().expect("valid engine url")))
         .initialization_script(init)
         .on_navigation(move |u| {
-            let ok = u.as_str().starts_with(&format!("{origin}/"));
-            if !ok && (u.scheme() == "https" || u.scheme() == "http") {
+            if u.as_str().starts_with(&format!("{origin}/")) {
+                return may_load(&app2, &eng2);
+            }
+            if u.scheme() == "https" || u.scheme() == "http" {
                 let _ = app2.opener().open_url(u.as_str(), None::<&str>);
             }
-            ok
+            false
         }))
 }
 
@@ -96,7 +168,16 @@ fn panel(app: &AppHandle, toggle: bool) {
             return; // this click is the one that just closed the panel
         }
     }
-    let eng = match engine(&state) {
+    if toggle {
+        if let Some(w) = app.get_webview_window("panel") {
+            if w.is_visible().unwrap_or(false) {
+                let _ = w.hide();
+                return;
+            }
+        }
+    }
+    // Showing the panel makes its page talk to the engine with the key.
+    let eng = match verified_engine(app) {
         Ok(e) => e,
         Err(msg) => {
             let _ = app.notification().builder().title("Orca isn't ready yet").body(msg).show();
@@ -152,8 +233,7 @@ fn panel(app: &AppHandle, toggle: bool) {
 }
 
 fn open_window(app: &AppHandle, label: &str, path: &str, title: &str, size: (f64, f64), extra_init: &str) -> Result<(), String> {
-    let state = app.state::<AppState>();
-    let eng = engine(&state)?;
+    let eng = verified_engine(app)?;
     if let Some(w) = app.get_webview_window(label) {
         let _ = w.show();
         let _ = w.set_focus();
@@ -176,16 +256,36 @@ fn guard(window: &WebviewWindow) -> Result<(), String> {
     let state = window.app_handle().state::<AppState>();
     let eng = engine(&state)?;
     let url = window.url().map_err(|e| e.to_string())?;
-    if logic::is_app_page(url.as_str(), &eng.base_url) {
-        Ok(())
-    } else {
-        Err("Not allowed from this page.".into())
+    if !logic::is_app_page(url.as_str(), &eng.base_url) {
+        return Err("Not allowed from this page.".into());
     }
+    // The right URL is not enough: the page must come from our engine, not
+    // from another program that took the port.
+    verified_engine(window.app_handle()).map(|_| ())
+}
+
+/// The pages ask this before each request that carries the key. Any page on
+/// the engine's origin may ask (the dashboard too): it only answers whether
+/// the engine still proves it is ours, and when it doesn't, the engine is
+/// forgotten and the windows that hold the key are closed. Runs off the main
+/// thread, since the check is a network round trip.
+#[tauri::command]
+async fn verify_engine(window: WebviewWindow) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = window.app_handle().state::<AppState>();
+        let eng = engine(&state)?;
+        let url = window.url().map_err(|e| e.to_string())?;
+        if !url.as_str().starts_with(&format!("{}/", eng.base_url)) {
+            return Err("Not allowed from this page.".into());
+        }
+        verified_engine(window.app_handle()).map(|_| ())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn dashboard_window(app: &AppHandle) -> Result<(), String> {
-    let state = app.state::<AppState>();
-    let eng = engine(&state)?;
+    let eng = verified_engine(app)?;
     // The dashboard reads its key from localStorage on the same origin.
     let seed = format!(
         "if (location.origin === {o}) {{ try {{ localStorage.setItem('orca-lite-api-key', {k}); }} catch (e) {{}} }}",
@@ -454,7 +554,8 @@ fn start_engine(app: AppHandle) {
             Ok(eng) => {
                 let eng = Arc::new(eng);
                 // Let only the engine's own pages call the commands above.
-                // Only the app's own pages, never the dashboard or other paths.
+                // Only the app's own pages, never the dashboard or other paths
+                // (the dashboard gets verify_engine alone, below).
                 let cap = CapabilityBuilder::new("engine-pages")
                     .remote(format!("{}/*", eng.base_url))
                     .windows(["panel", "setup"])
@@ -468,7 +569,8 @@ fn start_engine(app: AppHandle) {
                     .permission("allow-resize-panel")
                     .permission("allow-can-install-updates")
                     .permission("allow-install-update")
-                    .permission("allow-take-pending-link");
+                    .permission("allow-take-pending-link")
+                    .permission("allow-verify-engine");
                 // The clipboard key check is setup's alone; the card copy the panel's.
                 let setup_only = CapabilityBuilder::new("engine-setup")
                     .remote(format!("{}/*", eng.base_url))
@@ -479,7 +581,12 @@ fn start_engine(app: AppHandle) {
                     .remote(format!("{}/*", eng.base_url))
                     .windows(["panel"])
                     .permission("allow-copy-png");
-                for cap in [cap, setup_only, panel_only] {
+                // The dashboard may only ask whether the engine is still ours.
+                let dashboard_check = CapabilityBuilder::new("engine-dashboard")
+                    .remote(format!("{}/*", eng.base_url))
+                    .windows(["dashboard"])
+                    .permission("allow-verify-engine");
+                for cap in [cap, setup_only, panel_only, dashboard_check] {
                     if let Err(e) = app.add_capability(cap) {
                         eprintln!("orca: capability: {e}");
                     }
@@ -571,15 +678,20 @@ fn watch_notices(app: &AppHandle, summary: &serde_json::Value) {
     }
 }
 
-fn poll(app: AppHandle, mut eng: Arc<Engine>) {
+fn poll(app: AppHandle, eng: Arc<Engine>) {
+    // None once the engine is gone: nothing gets the key until a restart
+    // finds (or starts) an engine that proves it is ours.
+    let mut eng = Some(eng);
     let mut prev: Option<logic::Snapshot> = None;
     let mut failures = 0u32;
+    let mut unanswered = 0u32;
     let mut last_restart: Option<std::time::Instant> = None;
     loop {
-        let summary = eng.summary().ok();
+        let summary = eng.as_ref().and_then(|e| e.summary().ok());
         match summary.as_ref().and_then(logic::parse_summary) {
             Some(snap) => {
                 failures = 0;
+                unanswered = 0;
                 let title = logic::tray_title(&snap);
                 set_tray(&app, &title, &format!("OrcaRouter Lite · {title} today"));
                 for alert in logic::alerts(prev.as_ref(), &snap) {
@@ -598,14 +710,39 @@ fn poll(app: AppHandle, mut eng: Arc<Engine>) {
                     // Don't keep showing a number that may be stale.
                     set_tray(&app, "—", "OrcaRouter Lite: the engine isn't responding");
                 }
+                // Gone: forget it now. Not answering: only after HUNG_POLLS
+                // polls in a row, so a busy or just-woken engine isn't killed.
+                let gone = match eng.as_ref().map(|e| e.liveness()) {
+                    Some(Identity::Gone | Identity::NotOurs) => true,
+                    Some(Identity::NoAnswer) => {
+                        unanswered += 1;
+                        unanswered >= HUNG_POLLS
+                    }
+                    Some(Identity::Ours) | None => {
+                        unanswered = 0;
+                        false
+                    }
+                };
+                if gone {
+                    unanswered = 0;
+                    if let Some(gone) = eng.take() {
+                        forget_engine(&app, &gone);
+                    }
+                }
                 let may_restart = last_restart.map_or(true, |t| t.elapsed() > Duration::from_secs(60));
-                if eng.exited() && may_restart {
+                if eng.is_none() && may_restart {
                     last_restart = Some(std::time::Instant::now());
-                    if let Ok(fresh) = Engine::start() {
-                        let fresh = Arc::new(fresh);
-                        *app.state::<AppState>().engine.lock().unwrap() = Some(fresh.clone());
-                        eng = fresh;
-                        failures = 0;
+                    let state = app.state::<AppState>();
+                    match Engine::start() {
+                        Ok(fresh) => {
+                            let fresh = Arc::new(fresh);
+                            *state.engine.lock().unwrap() = Some(fresh.clone());
+                            *state.error.lock().unwrap() = None;
+                            eng = Some(fresh);
+                            failures = 0;
+                        }
+                        // Shown when the user opens the panel.
+                        Err(msg) => *state.error.lock().unwrap() = Some(msg),
                     }
                 }
             }
@@ -656,6 +793,7 @@ pub fn run() {
             install_update,
             clipboard_orca_key,
             clear_clipboard,
+            verify_engine,
             copy_png,
             take_pending_link
         ])

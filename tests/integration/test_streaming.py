@@ -556,12 +556,11 @@ async def test_streaming_auto_injects_include_usage_when_client_omits_it(stream_
     )
 
 
-async def test_streaming_respects_explicit_client_include_usage_false(stream_client):
-    """Regression: ChatCompletionRequest must declare `stream_options` as a
-    field, otherwise Pydantic silently drops it from the request body and
-    a client's explicit `include_usage=false` opt-out gets clobbered by
-    our auto-inject. (Codex round-2 [P2] — without the schema field the
-    auto-inject branch sees no client value and overrides to True.)"""
+async def test_streaming_include_usage_false_is_still_billed(stream_client):
+    """A client that sends `include_usage=false` must not stream for free.
+    Without usage the row is logged at 0 tokens / $0, so it never counts
+    toward the daily budget or an agent's cap. Usage is requested upstream
+    anyway; the client still gets the stream it asked for, with no usage."""
     client, fake = stream_client
     r = await client.post(
         "/v1/chat/completions",
@@ -574,10 +573,45 @@ async def test_streaming_respects_explicit_client_include_usage_false(stream_cli
     )
     assert r.status_code == 200
     call_kwargs = fake.acompletion.call_args.kwargs
-    assert call_kwargs.get("stream_options") == {"include_usage": False}, (
-        f"client opt-out must survive end-to-end; got "
-        f"{call_kwargs.get('stream_options')}"
+    assert call_kwargs.get("stream_options") == {"include_usage": True}
+
+    frames = _sse_payloads(r.text)
+    assert frames[-1] == "[DONE]"
+    assert all("usage" not in f for f in frames if isinstance(f, dict))
+    assert "".join(
+        c["delta"].get("content", "")
+        for f in frames if isinstance(f, dict)
+        for c in f["choices"]
+    ) == "Hello world"
+
+    from sqlalchemy import select
+
+    from packages.db import session as session_mod
+    from packages.db.models.request_log import RequestLog
+
+    async with session_mod._session_factory() as s:
+        rows = (await s.execute(select(RequestLog))).scalars().all()
+    assert len(rows) == 1
+    assert rows[0].input_tokens == 4
+    assert rows[0].output_tokens == 2
+    assert rows[0].cost_microcents > 0
+
+
+async def test_streaming_include_usage_false_keeps_other_stream_options(stream_client):
+    client, fake = stream_client
+    r = await client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "gpt-4o-mini",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": True,
+            "stream_options": {"include_usage": False, "include_obfuscation": False},
+        },
     )
+    assert r.status_code == 200
+    assert fake.acompletion.call_args.kwargs.get("stream_options") == {
+        "include_usage": True, "include_obfuscation": False,
+    }
 
 
 async def test_streaming_client_disconnect_writes_log_and_closes_upstream(
