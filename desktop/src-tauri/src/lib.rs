@@ -228,6 +228,26 @@ fn guard(window: &WebviewWindow) -> Result<(), String> {
     verified_engine(window.app_handle()).map(|_| ())
 }
 
+/// The pages ask this before each request that carries the key. Any page on
+/// the engine's origin may ask (the dashboard too): it only answers whether
+/// the engine still proves it is ours, and when it doesn't, the engine is
+/// forgotten and the windows that hold the key are closed. Runs off the main
+/// thread, since the check is a network round trip.
+#[tauri::command]
+async fn verify_engine(window: WebviewWindow) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = window.app_handle().state::<AppState>();
+        let eng = engine(&state)?;
+        let url = window.url().map_err(|e| e.to_string())?;
+        if !url.as_str().starts_with(&format!("{}/", eng.base_url)) {
+            return Err("Not allowed from this page.".into());
+        }
+        verified_engine(window.app_handle()).map(|_| ())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 fn dashboard_window(app: &AppHandle) -> Result<(), String> {
     let eng = verified_engine(app)?;
     // The dashboard reads its key from localStorage on the same origin.
@@ -498,7 +518,8 @@ fn start_engine(app: AppHandle) {
             Ok(eng) => {
                 let eng = Arc::new(eng);
                 // Let only the engine's own pages call the commands above.
-                // Only the app's own pages, never the dashboard or other paths.
+                // Only the app's own pages, never the dashboard or other paths
+                // (the dashboard gets verify_engine alone, below).
                 let cap = CapabilityBuilder::new("engine-pages")
                     .remote(format!("{}/*", eng.base_url))
                     .windows(["panel", "setup"])
@@ -512,7 +533,8 @@ fn start_engine(app: AppHandle) {
                     .permission("allow-resize-panel")
                     .permission("allow-can-install-updates")
                     .permission("allow-install-update")
-                    .permission("allow-take-pending-link");
+                    .permission("allow-take-pending-link")
+                    .permission("allow-verify-engine");
                 // The clipboard key check is setup's alone; the card copy the panel's.
                 let setup_only = CapabilityBuilder::new("engine-setup")
                     .remote(format!("{}/*", eng.base_url))
@@ -523,7 +545,12 @@ fn start_engine(app: AppHandle) {
                     .remote(format!("{}/*", eng.base_url))
                     .windows(["panel"])
                     .permission("allow-copy-png");
-                for cap in [cap, setup_only, panel_only] {
+                // The dashboard may only ask whether the engine is still ours.
+                let dashboard_check = CapabilityBuilder::new("engine-dashboard")
+                    .remote(format!("{}/*", eng.base_url))
+                    .windows(["dashboard"])
+                    .permission("allow-verify-engine");
+                for cap in [cap, setup_only, panel_only, dashboard_check] {
                     if let Err(e) = app.add_capability(cap) {
                         eprintln!("orca: capability: {e}");
                     }
@@ -714,6 +741,7 @@ pub fn run() {
             install_update,
             clipboard_orca_key,
             clear_clipboard,
+            verify_engine,
             copy_png,
             take_pending_link
         ])

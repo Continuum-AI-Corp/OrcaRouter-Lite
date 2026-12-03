@@ -11,10 +11,37 @@ export class EngineError extends Error {
   }
 }
 
+// Inside the desktop app, ask Rust to check the engine's identity before each
+// request that carries the key: if the engine stopped and another program
+// took the port, the key is not sent (and Rust closes this window). Calls
+// made while a check is in flight share it. In a plain browser there is no
+// bridge; `orca` checked the engine before it opened the page.
+export function engineVerifier(win) {
+  let inflight = null;
+  return async function verify() {
+    const invoke = win.__TAURI__?.core?.invoke;
+    if (!invoke) return;
+    if (!inflight) {
+      inflight = Promise.resolve()
+        .then(() => invoke("verify_engine"))
+        .finally(() => {
+          inflight = null;
+        });
+    }
+    try {
+      await inflight;
+    } catch {
+      throw new EngineError("Can't reach the Orca engine.", 0);
+    }
+  };
+}
+
 export function createEngine(win = window) {
   const { baseUrl, key } = engineConfig(win.location, win.__ORCA__);
+  const verify = engineVerifier(win);
 
   async function call(method, path, body) {
+    await verify();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
     let resp;
@@ -48,6 +75,7 @@ export function createEngine(win = window) {
   return {
     baseUrl,
     key,
+    verify,
     hasKey: Boolean(key),
     request: call, // page-specific calls (see setupCalls below)
     summary: () => call("GET", `/v1/app/summary?tz_offset_minutes=${tzOffsetMinutes()}`),
@@ -205,6 +233,7 @@ export function setupCalls(engine) {
 // createEngine's: same origin, the app key, errors as EngineError.
 
 async function panelCall(engine, method, path, body, timeoutMs = TIMEOUT_MS) {
+  await engine.verify();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   let resp;

@@ -95,10 +95,12 @@ person on one computer:
   `engine.json` (0600). Before sending its key anywhere, the app and the CLI
   challenge the listener at `/health/identity` and check an HMAC of that
   secret, so another program that grabs the port first gets nothing. The app
-  repeats the check before every request that carries the key and before it
-  opens or shows a window that holds it, not only at startup: if the engine
-  stops or crashes and another program takes the port, the app stops sending
-  the key, closes those windows, and only resumes with an engine that passes.
+  repeats the check before every request that carries the key, including the
+  ones its own windows (panel, setup, dashboard) send, which ask the app to
+  check first, and before it opens or shows a window that holds the key, not
+  only at startup: if the engine stops or crashes and another program takes
+  the port, the app stops sending the key, closes those windows, and only
+  resumes with an engine that passes.
 - **No third-party scripts.** In desktop mode the interactive API docs (which
   load from a CDN) are switched off, and the app injects its key only into its
   own pages under `/desktop/`. Those pages may call only the app's own native
