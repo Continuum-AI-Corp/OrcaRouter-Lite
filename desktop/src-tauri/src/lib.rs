@@ -56,7 +56,8 @@ const ENGINE_WINDOWS: [&str; 3] = ["panel", "setup", "dashboard"];
 /// The program on the port no longer proves it is our engine (it stopped, or
 /// another program took the port): stop using this engine so the key goes
 /// nowhere, and close the windows that carry the key, so their pages stop
-/// sending it and a reload can't hand it to whatever serves the port now.
+/// sending it and a reload can't hand it to whatever serves the port now
+/// (`may_load` also refuses such a reload while the windows are closing).
 fn forget_engine(app: &AppHandle, eng: &Arc<Engine>) {
     let state = app.state::<AppState>();
     {
@@ -98,25 +99,50 @@ pub fn tz_offset_minutes() -> i64 {
     i64::from(chrono::Local::now().offset().local_minus_utc()) / 60
 }
 
+/// May a window built for `eng` load a page now? The init script hands the
+/// key to every page it loads from the engine's origin, so each load (a
+/// reload, or the panel moving to setup) is checked like a request: only from
+/// this same engine, and only while it still proves it is ours.
+fn may_load(app: &AppHandle, eng: &Arc<Engine>) -> bool {
+    let current = app.state::<AppState>().engine.lock().unwrap().clone();
+    if !current.is_some_and(|c| Arc::ptr_eq(&c, eng)) {
+        return false;
+    }
+    match eng.liveness() {
+        Identity::Ours => true,
+        Identity::NoAnswer => false,
+        Identity::Gone | Identity::NotOurs => {
+            // This runs inside the window's own navigation callback; close
+            // the windows from another thread.
+            let (app, eng) = (app.clone(), eng.clone());
+            std::thread::spawn(move || forget_engine(&app, &eng));
+            false
+        }
+    }
+}
+
 /// Inject the app key and refuse to navigate anywhere but the engine.
 fn engine_window<'a>(
     app: &'a AppHandle,
     label: &str,
-    eng: &Engine,
+    eng: &Arc<Engine>,
     path: &str,
     init: String,
 ) -> tauri::Result<WebviewWindowBuilder<'a, tauri::Wry, AppHandle>> {
     let url = format!("{}{}", eng.base_url, path);
     let origin = eng.base_url.clone();
     let app2 = app.clone();
+    let eng2 = eng.clone();
     Ok(WebviewWindowBuilder::new(app, label, WebviewUrl::External(url.parse().expect("valid engine url")))
         .initialization_script(init)
         .on_navigation(move |u| {
-            let ok = u.as_str().starts_with(&format!("{origin}/"));
-            if !ok && (u.scheme() == "https" || u.scheme() == "http") {
+            if u.as_str().starts_with(&format!("{origin}/")) {
+                return may_load(&app2, &eng2);
+            }
+            if u.scheme() == "https" || u.scheme() == "http" {
                 let _ = app2.opener().open_url(u.as_str(), None::<&str>);
             }
-            ok
+            false
         }))
 }
 

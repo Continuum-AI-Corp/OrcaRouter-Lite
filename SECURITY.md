@@ -97,15 +97,16 @@ person on one computer:
   secret, so another program that holds the port gets nothing. The app repeats
   the check right before every request that carries the key, including the ones
   its own windows (panel, setup, dashboard) send, which ask the app to check
-  first, and before it opens or shows a window that holds the key, not only at
-  startup: if the engine stops or crashes and another program takes the port,
-  the app stops sending the key, closes those windows, and only resumes with an
-  engine that passes. An engine that is only slow to answer gets no key until
-  it does, but is left running; the app restarts it only after it has failed to
-  answer for about a minute. The check and the request that carries the key are
-  separate connections, so this does not cover a program that takes the port in
-  the moment between them, right as the engine exits; signing each request
-  instead of sending the key is planned.
+  first, and before it opens or shows a window that holds the key or loads a
+  page in one (a reload included), not only at startup: if the engine stops or
+  crashes and another program takes the port, the app stops sending the key,
+  closes those windows, and only resumes with an engine that passes. An engine
+  that is only slow to answer gets no key until it does, but is left running;
+  the app restarts it only after it has failed to answer for about a minute.
+  The check and the request that carries the key are separate connections, so
+  this does not cover a program that takes the port in the moment between them,
+  right as the engine exits; signing each request instead of sending the key is
+  planned.
 - **No third-party scripts.** In desktop mode the interactive API docs (which
   load from a CDN) are switched off, and the app injects its key only into its
   own pages under `/desktop/`. Those pages may call only the app's own native
