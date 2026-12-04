@@ -24,6 +24,7 @@ from packages.db import session as session_mod
 
 SKIP_AUTH_PATHS: set[str] = {
     "/health",
+    "/health/identity",
     "/health/ready",
     "/docs",
     "/redoc",
@@ -38,6 +39,41 @@ SKIP_AUTH_PREFIXES: tuple[str, ...] = ("/static",)
 # Gemini surface needs its own entry or it would be waved through as
 # "static" with no credential check at all.
 GUARDED_PREFIXES: tuple[str, ...] = ("/api/", "/v1/", "/v1beta/")
+
+# Keys the desktop app mints for coding agents (`agent:<id>`) may only call
+# models. An agent key lifted from a config file must not be able to mint
+# keys, read spend, change providers or rewire other agents.
+AGENT_KEY_PREFIX = "agent:"
+AGENT_ALLOWED_PREFIXES: tuple[str, ...] = (
+    "/v1/chat/completions",
+    "/v1/messages",
+    "/v1/responses",
+    "/v1/models",
+    "/v1beta/",
+)
+
+
+async def _desktop_budget_stop(path: str, key_context) -> str | None:
+    """Desktop mode: refuse an agent past today's budget (the workspace's in
+    "stop" mode, or the agent's own cap)."""
+    from app.config import get_settings
+
+    if not get_settings().orca_desktop_mode:
+        return None
+    from packages.desktop import budget
+
+    if not budget.is_generation(path):
+        return None
+    try:
+        async with session_mod._session_factory() as session:
+            return await budget.stop_reason(session, key_context.workspace_id, key_name=key_context.name)
+    except Exception as exc:
+        # Never block traffic because the check itself failed, but say so:
+        # a silently failing check means the budget isn't enforced.
+        import structlog
+
+        structlog.get_logger().error("budget_stop_check_failed", error=repr(exc))
+        return None
 
 
 def _is_public(path: str) -> bool:
@@ -97,8 +133,8 @@ def _extract_credentials(scope) -> list[str]:
     return candidates
 
 
-_ANTHROPIC_ERROR_TYPES = {401: "authentication_error", 403: "permission_error"}
-_GOOGLE_STATUSES = {401: "UNAUTHENTICATED", 403: "PERMISSION_DENIED", 503: "UNAVAILABLE"}
+_ANTHROPIC_ERROR_TYPES = {401: "authentication_error", 403: "permission_error", 429: "rate_limit_error"}
+_GOOGLE_STATUSES = {400: "FAILED_PRECONDITION", 401: "UNAUTHENTICATED", 403: "PERMISSION_DENIED", 503: "UNAVAILABLE"}
 
 
 def protocol_for_scope(scope) -> str:
@@ -149,7 +185,9 @@ def _error_payload(protocol: str, status: int, message: str, error_type: str) ->
     return json.dumps(body).encode()
 
 
-async def _send_error(send, scope, status: int, message: str, error_type: str) -> None:
+async def _send_error(
+    send, scope, status: int, message: str, error_type: str, headers: dict[str, str] | None = None
+) -> None:
     body = _error_payload(protocol_for_scope(scope), status, message, error_type)
     await send({
         "type": "http.response.start",
@@ -157,9 +195,28 @@ async def _send_error(send, scope, status: int, message: str, error_type: str) -
         "headers": [
             [b"content-type", b"application/json"],
             [b"content-length", str(len(body)).encode()],
+            *([k.encode(), v.encode()] for k, v in (headers or {}).items()),
         ],
     })
     await send({"type": "http.response.body", "body": body})
+
+
+async def _send_budget_stop(send, scope, reason: str) -> None:
+    """Refuse a paused agent so it stops at once and shows `reason`.
+
+    Agents retry 429s on their own (Claude Code retried 18 times in two
+    minutes, looking hung), and each agent honours a different signal:
+    - Anthropic SDK / Claude Code: a 429 with `x-should-retry: false` is
+      shown once and not retried (a 400 is re-sent in several variants).
+    - Codex retries 429 or replaces our text with its own quota message,
+      and Gemini CLI retries 429 even with the header; both stop on a 400
+      and print the message.
+    """
+    from packages.desktop import budget
+
+    status = 429 if protocol_for_scope(scope) == "anthropic" else 400
+    headers = {"x-should-retry": "false", "retry-after": str(budget.seconds_until_reset())}
+    await _send_error(send, scope, status, reason, "budget_exceeded", headers)
 
 
 # Specificity of AuthError messages from validate_api_key. A later
@@ -249,6 +306,16 @@ class AuthMiddleware:
             message = auth_error.message if auth_error else "Invalid API key"
             await _send_error(send, scope, status, message, "auth_error")
             return
+        if key_context.name.startswith(AGENT_KEY_PREFIX) and not path.startswith(AGENT_ALLOWED_PREFIXES):
+            await _send_error(
+                send, scope, 403, "This key belongs to a coding agent and can only call models.", "forbidden"
+            )
+            return
+        if key_context.name.startswith(AGENT_KEY_PREFIX):
+            reason = await _desktop_budget_stop(path, key_context)
+            if reason:
+                await _send_budget_stop(send, scope, reason)
+                return
         scope.setdefault("state", {})["key_context"] = key_context
         scope.setdefault("state", {})["workspace_id"] = key_context.workspace_id
 

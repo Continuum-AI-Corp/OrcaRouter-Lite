@@ -46,10 +46,14 @@ class CompletionResponse:
 
 
 class UpstreamProviderError(Exception):
-    def __init__(self, message: str, *, http_status: int, error_type: str) -> None:
+    def __init__(self, message: str, *, http_status: int, error_type: str, deployment_id: str | None = None) -> None:
         super().__init__(message)
         self.http_status = http_status
         self.error_type = error_type
+        # The deployment that failed, when the error is about one in particular.
+        self.deployment_id = deployment_id
+        # When several models were tried: what each of them said.
+        self.attempts_summary: str | None = None
 
 
 @dataclass
@@ -68,3 +72,10 @@ class ProviderDeployment:
     # really the SAME upstream under two names (the hosted wire-id aliases)
     # must share one id, or each name probes a dead upstream separately.
     deployment_id: str | None = None
+    # Per-deployment request timeout in seconds (local models: a slow
+    # computer must hand the request on to the cloud, not hang it).
+    timeout: float | None = None
+    connect_timeout: float | None = None
+    # Extra provider parameters sent with every request to this deployment
+    # (Ollama's num_ctx, the context size it runs the model with).
+    extra_params: dict | None = None

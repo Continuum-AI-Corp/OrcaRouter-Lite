@@ -557,8 +557,20 @@ _STREAM_ERROR_TYPE_TO_CODE = {
     "upstream_auth_error": 403,
     "no_providers_configured": 403,
     "no_capable_provider": 403,
+    # The desktop app's refusals: only a paid model could serve the request
+    # (the user has to allow paid models), or OrcaRouter is out of credit.
+    # Neither succeeds on retry.
+    "needs_paid_model": 403,
+    # OrcaRouter refused its free models for this account: no retry helps.
+    "free_unavailable": 403,
+    "out_of_credit": 403,  # PERMISSION_DENIED: Google has no 402
+    "payment_required": 403,
     "upstream_timeout": 503,
     "upstream_error": 503,
+    # Ollama / LM Studio / llama.cpp isn't running. A 5xx would have the
+    # agent back off and retry for minutes; nothing changes until the user
+    # starts it, so it's a plain bad request on this surface.
+    "local_runtime_unavailable": 400,
 }
 
 
@@ -730,6 +742,9 @@ def stream_error_chunk(message: str) -> dict:
 _STATUS_TO_GOOGLE_STATUS = {
     400: "INVALID_ARGUMENT",
     401: "UNAUTHENTICATED",
+    # Google has no 402; a billing refusal is a permission problem, and
+    # INTERNAL would invite retries that can't succeed.
+    402: "PERMISSION_DENIED",
     403: "PERMISSION_DENIED",
     404: "NOT_FOUND",
     429: "RESOURCE_EXHAUSTED",

@@ -43,7 +43,7 @@ jobs:
       id-token: write      # provenance attestation
       attestations: write  # provenance attestation
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
 
       - name: resolve image name + platforms
         id: cfg
@@ -64,12 +64,12 @@ jobs:
             echo "platforms=linux/amd64" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
         if: startsWith(github.ref, 'refs/tags/v')
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -77,7 +77,7 @@ jobs:
 
       - name: image tags + labels
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           images: ${{ steps.cfg.outputs.image }}
           # This is the *promote* list, not what the build pushes: these tags
@@ -91,7 +91,7 @@ jobs:
 
       - name: build + push
         id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           platforms: ${{ steps.cfg.outputs.platforms }}
@@ -174,10 +174,38 @@ jobs:
           fi
           echo "digest=$released" >> "$GITHUB_OUTPUT"
 
+      # Keyless cosign signature (Sigstore, GitHub OIDC identity) on the exact
+      # digest the release tags resolve to: `cosign verify` in SECURITY.md.
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+
+      - name: sign the image
+        env:
+          DIGEST: ${{ steps.promote.outputs.digest }}
+          IMAGE: ${{ steps.cfg.outputs.image }}
+        run: cosign sign --yes "${IMAGE}@${DIGEST}"
+
+      # SPDX SBOM of the published image, attached to the registry as an
+      # attestation so `gh attestation verify --predicate-type …spdx…` works.
+      - name: generate SBOM
+        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        with:
+          image: ${{ steps.cfg.outputs.image }}@${{ steps.promote.outputs.digest }}
+          format: spdx-json
+          output-file: sbom.spdx.json
+          upload-artifact: true
+
+      - name: attest SBOM
+        uses: actions/attest-sbom@bd218ad0dbcb3e146bd073d1d9c6d78e08aa8a0b # v2.4.0
+        with:
+          subject-name: ${{ steps.cfg.outputs.image }}
+          subject-digest: ${{ steps.promote.outputs.digest }}
+          sbom-path: sbom.spdx.json
+          push-to-registry: true
+
       # Attests what the release tags resolve to, so
       # `gh attestation verify oci://…:latest` verifies the image people pull.
       - name: attest build provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
           subject-name: ${{ steps.cfg.outputs.image }}
           subject-digest: ${{ steps.promote.outputs.digest }}
@@ -217,9 +245,9 @@ jobs:
       contents: write  # attach the dists to the GitHub release
       id-token: write  # PyPI trusted publishing (OIDC) — no API token stored
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
 
@@ -261,16 +289,27 @@ jobs:
       # published PyPI version can never be replaced, so writing it first would
       # leave a failure here half-done — and the re-run would abort at the
       # upload step before ever reaching the attach.
+      # The CLI-only Homebrew formula installs this exact sdist from PyPI, so
+      # it is rendered from the file being published (copy it to the tap's
+      # Formula/orcarouter-lite.rb; see RELEASING.md).
+      - name: render the Homebrew formula for the CLI
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          python packaging/homebrew/render_formula.py --version "$v" \
+            --sdist "dist/orcarouter_lite-$v.tar.gz" > orcarouter-lite-formula.rb
+          cat orcarouter-lite-formula.rb
+
       - name: attach dists to the GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
             || gh release create "$GITHUB_REF_NAME" --generate-notes
-          gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          gh release upload "$GITHUB_REF_NAME" dist/* orcarouter-lite-formula.rb --clobber
 
       - name: publish to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
+        # Pinned by commit: this job holds the PyPI publishing identity.
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           # Makes a re-run of a partially failed release a no-op here instead of
           # a hard "File already exists" abort. The tag/version gate above is

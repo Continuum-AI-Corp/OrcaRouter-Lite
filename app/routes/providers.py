@@ -47,6 +47,7 @@ from app.config import get_settings
 from app.deps import get_db, get_key_context
 from app.router_cache import usable_providers_from_db
 from packages.auth.encryption import credential_is_decryptable, encrypt_credential
+from packages.auth.guards import require_unrestricted
 from packages.auth.types import KeyContext
 from packages.db.models.provider_key import ProviderKey
 
@@ -113,6 +114,9 @@ _KNOWN_KEY_PREFIXES: dict[str, tuple[str, ...]] = {
     "deepseek": ("sk-",),
     "fireworks": ("fw_",),
     "orcarouter": ("sk-orca-",),
+    "moonshot": ("sk-",),
+    "qwen": ("sk-",),
+    "openrouter": ("sk-or-",),
 }
 
 _PROVIDER_DISPLAY = {
@@ -124,6 +128,9 @@ _PROVIDER_DISPLAY = {
     "deepseek": "DeepSeek",
     "fireworks": "Fireworks",
     "orcarouter": "OrcaRouter",
+    "moonshot": "Moonshot",
+    "qwen": "DashScope",
+    "openrouter": "OpenRouter",
 }
 
 
@@ -161,6 +168,19 @@ def provider_key_format_warning(provider: str, api_key: str) -> str | None:
         f"Key prefix '{shown}' doesn't match known {label} format "
         f"(expected {expected}). Verify this is correct."
     )
+
+
+@router.get("/supported")
+async def supported_providers(_kc: KeyContext = Depends(get_key_context)) -> dict:
+    """Every provider a key can be added for, in display order, with what the
+    UI needs to ask for one (key shape, env var, where to get it). Static
+    and key-free, so any valid key may read it."""
+    from packages.desktop.links import SETUP, with_ref
+    from packages.desktop.provider_check import CHECKS
+    from packages.litellm_adapter.provider_registry import supported_providers as rows
+
+    token_url = with_ref(get_settings().orcarouter_token_url, SETUP)
+    return {"providers": rows(checkable=set(CHECKS), token_url=token_url)}
 
 
 @router.get("")
@@ -233,6 +253,7 @@ async def set_provider_key(
     provider: str,
     body: SetProviderKey,
     _kc: KeyContext = Depends(get_key_context),
+    _restricted: None = Depends(require_unrestricted),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     api_key = body.api_key.strip()
@@ -317,6 +338,7 @@ async def set_provider_key(
 async def delete_provider_key(
     provider: str,
     _kc: KeyContext = Depends(get_key_context),
+    _restricted: None = Depends(require_unrestricted),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
     """Hard-delete the DB row for this provider. After this, runtime

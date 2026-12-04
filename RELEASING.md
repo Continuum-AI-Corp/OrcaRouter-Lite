@@ -1,15 +1,23 @@
 # Releasing
 
-OrcaRouter Lite ships three artifacts. `.github/workflows/release.yml` publishes
-the two automatable ones; the Railway template needs a Railway account and stays
-manual. This file covers the one-time setup each one needs and the steps to cut a
-release.
+OrcaRouter Lite ships these artifacts. `.github/workflows/release.yml` and
+`.github/workflows/desktop.yml` publish the automatable ones; the Railway
+template and the Homebrew tap need accounts outside this repo. This file covers
+the one-time setup each one needs and the steps to cut a release.
 
 | Artifact | Where | Published by |
 |---|---|---|
-| Container image | `ghcr.io/continuum-ai-corp/orcarouter-lite` | `release.yml` — `image` job |
+| Container image | `ghcr.io/continuum-ai-corp/orcarouter-lite` | `release.yml` — `image` job (cosign-signed, SBOM + provenance) |
 | Python package | [pypi.org/p/orcarouter-lite](https://pypi.org/p/orcarouter-lite) | `release.yml` — `pypi` job |
+| Desktop installers (`.dmg`, `.deb`, `.AppImage`, Windows setup `.exe`) | GitHub release | `desktop.yml` — `bundle` job |
+| Homebrew cask | GitHub release asset `orcarouter-lite.rb`, copied to the tap | `desktop.yml` — `homebrew-cask` job, then manual copy |
+| Homebrew formula (CLI only) | GitHub release asset `orcarouter-lite-formula.rb`, copied to the tap | `release.yml` — `pypi` job, then manual copy |
+| winget manifests | GitHub release assets `OrcaRouter.Lite*.yaml`, submitted to `microsoft/winget-pkgs` | `desktop.yml` — `winget-manifest` job, then a manual pull request |
+| Landing page | <https://continuum-ai-corp.github.io/OrcaRouter-Lite/> | `pages.yml` on pushes to `site/` |
 | Railway template | [railway.com](https://railway.com) marketplace | manual, see below |
+
+Pull requests that touch `desktop/` build every installer unsigned, as
+workflow artifacts, so a release never ships a platform that wasn't built.
 
 ---
 
@@ -87,9 +95,141 @@ Steps 3 and 4 are scriptable against Railway's public API (`templateGenerate` +
 `templatePublish` both accept an account token); that tooling is not part of
 this change.
 
+### 4. macOS signing and notarisation
+
+Without these the `.dmg` is built unsigned and Gatekeeper warns on first open.
+Add them as **environment secrets of `desktop-release`** (Settings →
+Environments → desktop-release; see section 7 for the environment itself), not
+as repository secrets:
+
+| Secret | What it is |
+|---|---|
+| `APPLE_CERTIFICATE` | base64 of the "Developer ID Application" certificate exported as `.p12` |
+| `APPLE_CERTIFICATE_PASSWORD` | the `.p12` export password |
+| `APPLE_SIGNING_IDENTITY` | e.g. `Developer ID Application: Continuum AI Corp (TEAMID)` |
+| `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` | notarisation: Apple ID, an app-specific password, the team ID |
+
+The workflow exports them only when set and only on release tags, so pull
+requests and forks keep building ad-hoc signed.
+`desktop/src-tauri/Entitlements.plist` carries the hardened-runtime exceptions
+the bundled Python engine needs.
+
+### 5. Homebrew tap
+
+Create `Continuum-AI-Corp/homebrew-tap` once. After each release, copy the
+`orcarouter-lite.rb` asset into `Casks/` there and the
+`orcarouter-lite-formula.rb` asset to `Formula/orcarouter-lite.rb`. Users then
+install the app with `brew install --cask continuum-ai-corp/tap/orcarouter-lite`
+and the CLI alone with `brew install continuum-ai-corp/tap/orcarouter-lite`.
+The formula installs the sdist from PyPI, so publish to PyPI first.
+
+### 5b. winget
+
+After each release, submit the three `OrcaRouter.Lite*.yaml` assets to
+`microsoft/winget-pkgs`; see [packaging/winget/README.md](packaging/winget/README.md).
+
+### 5c. Landing page
+
+Settings → Pages → Build and deployment → Source: **GitHub Actions**, once.
+`pages.yml` then publishes `site/` on every push to `main` that touches it.
+
+### 6. Benchmark secrets
+
+`benchmark.yml` needs provider keys (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
+`GOOGLE_API_KEY`, `GROQ_API_KEY`) or one `ORCAROUTER_API_KEY`. Without them the
+nightly job fails instead of publishing a report of failures.
+
+### 7. Windows code signing
+
+Windows ships one installer, the NSIS setup `.exe`. There is no `.msi`: Tauri's
+MSI has no uninstall hook, so uninstalling it left agents pointing at a removed
+engine, and every extra installer costs more signings. Release tags sign it with the
+company's SSL.com eSigner certificate (OV, publisher "CONTINUUM AI PTE. LTD."),
+the same certificate OrcaRouter-O2 signs Orca Connect with. Signing runs inside
+`tauri build` through `desktop/src-tauri/windows/sign.ps1` (Tauri's
+`signCommand`).
+
+**Signings cost.** The eSigner plan is a yearly allowance of signings shared by
+every product on the certificate (check "Unused Signings" on the SSL.com order
+page). Only the four `.exe` files are signed: the app, the `orca-engine`
+sidecar, the uninstaller and the setup. That is **4 signings per release**, and
+the build prints the count ("Files sent to the signer"). A signing that
+succeeded still counts when a later step fails, so re-running a tag spends 4
+more. NSIS plugin DLLs are deliberately left unsigned.
+
+One-time setup by a repository admin:
+
+1. **Environment.** Settings → Environments → New environment
+   `desktop-release`, with required reviewers (the release owners) and
+   deployment tags limited to `v*`. All four installer builds of a release tag
+   use it, so every release waits for one approval (approve the four jobs
+   together) before anything is signed. It holds every signing secret: these
+   four, the updater key (section 8) and the Apple secrets (section 4).
+2. **Environment secrets** of `desktop-release` (not repository secrets, which
+   any workflow can read, including a modified copy of the workflow on an
+   unmerged branch a tag points at, which would skip the reviewers), the same
+   four values as OrcaRouter-O2's `connect-release` environment:
+
+   | Secret | What it is |
+   |---|---|
+   | `ES_USERNAME` | SSL.com account user name |
+   | `ES_PASSWORD` | SSL.com account password |
+   | `ES_CREDENTIAL_ID` | eSigner credential id of the code-signing order |
+   | `ES_TOTP_SECRET` | eSigner TOTP secret: the "secret code" shown next to the QR code (or the `secret=` value inside it), copied exactly; not a 6-digit code |
+
+3. **CodeSignTool is pinned.** `sign.ps1` downloads SSL.com's CodeSignTool
+   (`$CodeSignToolVersion`, v1.3.2) and refuses to run it unless its SHA-256
+   matches `$CodeSignToolSha256`, because it is handed all four secrets. The
+   pinned `CodeSignTool-v1.3.2.zip` (31,515,855 bytes) was reviewed: its jar is
+   signed by SSL Corp's EV code signing certificate and `jarsigner -verify`
+   passes. GitHub publishes no digest for that asset. To upgrade, download the
+   new zip from <https://github.com/SSLcom/CodeSignTool/releases> on a trusted
+   machine, review it, and commit the new version and its hash together:
+
+   ```powershell
+   (Get-FileHash CodeSignTool-v1.3.2.zip -Algorithm SHA256).Hash.ToLower()
+   ```
+
+A tag build without the secrets fails at the "Windows signing" step
+instead of publishing an unsigned installer. After signing, every file is
+checked for a valid chain, a timestamp and the publisher, and the setup, app and
+engine `.exe` are checked again before upload. Pull requests and manual runs
+sign the same four files with a throwaway self-signed certificate, so the whole
+path runs on every change without spending signings.
+
+An OV certificate removes "Unknown publisher" at once; SmartScreen's "Windows
+protected your PC" can still show for a new release until it builds reputation
+(shared across everything signed with this certificate).
+
+### 8. In-app updates
+
+Released apps announce new versions either way. To have them **install**
+updates in place (download, verify the signature, restart), create the
+updater's signing key once, on a trusted machine:
+
+```bash
+cd desktop && npx tauri signer generate -w ~/.tauri/orcarouter-lite.key
+```
+
+Then add the private key as the `desktop-release` **environment secret**
+`TAURI_SIGNING_PRIVATE_KEY` (the file's contents) and its password as
+`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, never as repository secrets: whoever holds
+this key can ship an update every installed app accepts, and replacing it means
+every user reinstalls. Add the contents of the `.pub` file as the repository
+**variable** `TAURI_UPDATER_PUBKEY` (it is public). Tagged releases then build the public key into the
+app, sign each platform's update, and attach `latest.json`; the app fetches it
+from `releases/latest/download/latest.json` and refuses anything not signed by
+that key. Keep the private key backed up: losing it means shipped apps can't
+take updates until users reinstall. Pull requests sign with a throwaway key so
+the updater build stays tested.
+
 ---
 
 ## Cutting a release
+
+Bump the version in all four places first (a test fails if they disagree):
+`pyproject.toml`, `desktop/src-tauri/tauri.conf.json`,
+`desktop/src-tauri/Cargo.toml` and `desktop/package.json`.
 
 1. Bump `version` in `pyproject.toml`. The `pypi` job refuses to publish if it
    does not match the tag, so this is the only place the number lives.
