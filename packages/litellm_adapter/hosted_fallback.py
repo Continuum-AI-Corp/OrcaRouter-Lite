@@ -9,6 +9,8 @@ per-call diagnostics so callers can surface `x-orca-fallback: true`.
 
 from __future__ import annotations
 
+import math
+
 from packages.litellm_adapter.types import ProviderDeployment
 
 HOSTED_PROVIDER = "orcarouter"
@@ -33,6 +35,20 @@ def hosted_cost_usd(hidden: dict | None) -> float | None:
         return float(raw) if raw is not None else None
     except (TypeError, ValueError):
         return None
+
+
+def adapter_cost_metadata(
+    hidden: dict, served: ProviderDeployment | None, estimate: float | None,
+) -> dict[str, float | None]:
+    """Keep the provenance of an exact OrcaRouter response-header bill."""
+    bill = hosted_cost_usd(hidden)
+    if bill is not None and math.isfinite(bill) and bill >= 0:
+        if served is not None and served.provider == HOSTED_PROVIDER:
+            return {"cost_usd": bill, "hosted_cost_usd": bill}
+        if bill > 0:
+            # Compatible upstreams may also report a positive charge.
+            return {"cost_usd": bill}
+    return {"cost_usd": estimate}
 
 
 def _norm_base(url: str | None) -> str:

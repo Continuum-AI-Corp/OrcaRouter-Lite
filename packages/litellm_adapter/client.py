@@ -18,8 +18,8 @@ import structlog
 from packages.litellm_adapter.hosted_catalog import is_free_hosted
 from packages.litellm_adapter.hosted_fallback import (
     HOSTED_DEPLOYMENT_PREFIX,
+    adapter_cost_metadata,
     hidden_params_of,
-    hosted_cost_usd,
     match_served_deployment,
     resolve_provider_and_fallback,
 )
@@ -495,14 +495,14 @@ class OrcaLiteLLMClient:
 
         # OrcaRouter reports each request's exact cost in a response header
         # (asked for with X-OrcaRouter-beta-usd); it beats LiteLLM's own
-        # estimate, which doesn't know hosted prices.
-        hosted_cost = hosted_cost_usd(hidden)
+        # estimate, which doesn't know hosted prices. Only a header from a
+        # matched OrcaRouter deployment is kept as the exact bill.
+        served = match_served_deployment(self._deployments, hidden=hidden, served_model=out.get("model"))
         out["_orca_meta"] = {
             "provider": provider,
             "latency_ms": latency_ms,
-            "cost_usd": hosted_cost if hosted_cost is not None else litellm_cost_usd,
+            **adapter_cost_metadata(hidden, served, litellm_cost_usd),
         }
-        served = match_served_deployment(self._deployments, hidden=hidden, served_model=out.get("model"))
         if served is not None:
             # The deployment's own name (e.g. a free model's id), whatever
             # spelling the upstream put in the response.

@@ -159,6 +159,460 @@ async def stream_client(tmp_sqlite_url, monkeypatch):
 
 # ── tests ──
 
+@pytest.mark.parametrize("cost_source", ["frame", "wrapper", "chunk", "usage", "usage-then-counters"])
+@pytest.mark.parametrize("surface", ["openai", "anthropic", "gemini"])
+async def test_cached_stream_cost_and_authoritative_controls_persist_to_spend(stream_client, monkeypatch, cost_source, surface):
+    """Same engine/stream frames, varying only cache reads or explicit cost."""
+    from types import SimpleNamespace
+
+    from sqlalchemy import select
+
+    from packages.db import session as session_mod
+    from packages.db.models.request_log import RequestLog
+    from packages.litellm_adapter.catalog import CATALOG_BY_ID
+
+    client, fake = stream_client
+    model = "gpt-4o-mini"
+    priced = SimpleNamespace(**{**vars(CATALOG_BY_ID[model]),
+                               "input_cost_per_token": 2.5e-6, "output_cost_per_token": 1e-5,
+                               "cache_read_input_token_cost": 1.25e-6})
+    monkeypatch.setitem(CATALOG_BY_ID, model, priced)
+    cache_reads = 9000
+    explicit_cost = None
+
+    class Stream:
+        def __init__(self, usage):
+            self.usage = usage
+            self._hidden_params = {}
+
+        async def __aiter__(self):
+            yield {"model": model, "choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}
+            terminal = {"model": model, "choices": [], "usage": self.usage}
+            if explicit_cost and cost_source == "usage":
+                self.usage["cost_usd"] = explicit_cost
+                terminal["_orca_meta"] = {"provider": "openai", "cost_usd": 0.003375}
+            if explicit_cost and cost_source == "usage-then-counters":
+                yield {"model": model, "choices": [], "usage": {**self.usage, "cost_usd": explicit_cost}}
+                terminal["_orca_meta"] = {"provider": "openai", "cost_usd": 0.003375}
+            if explicit_cost and cost_source == "frame":
+                terminal["_orca_meta"] = {"provider": "openai", "cost_usd": explicit_cost}
+            if explicit_cost and cost_source == "chunk":
+                from litellm.types.utils import ModelResponseStream
+
+                terminal = ModelResponseStream(**terminal)
+                terminal._hidden_params["response_cost"] = explicit_cost
+            yield terminal
+            if explicit_cost and cost_source == "wrapper":
+                self._hidden_params["response_cost"] = explicit_cost
+
+    async def upstream(**kwargs):
+        usage = {"prompt_tokens": 10000, "completion_tokens": 100, "total_tokens": 10100,
+                 "prompt_tokens_details": {"cached_tokens": cache_reads}}
+        if kwargs.get("stream"):
+            return Stream(usage)
+        return {"model": model, "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+                "usage": usage, "_orca_meta": {"provider": "openai", "cost_usd": 0.01475}}
+
+    fake.acompletion.side_effect = upstream
+
+    async def request(*, stream=False, deterministic=False):
+        if surface == "gemini":
+            action = "streamGenerateContent?alt=sse" if stream else "generateContent"
+            payload = {"contents": "hi"}
+            if deterministic:
+                payload["generationConfig"] = {"temperature": 0}
+            return await client.post(f"/v1beta/models/{model}:{action}", json=payload)
+        payload = {"model": model, "messages": [{"role": "user", "content": "hi"}], "stream": stream}
+        if deterministic:
+            payload["temperature"] = 0
+        if surface == "anthropic":
+            payload["max_tokens"] = 128
+        endpoint = "/v1/messages" if surface == "anthropic" else "/v1/chat/completions"
+        return await client.post(endpoint, json=payload)
+
+    blocking = await request()
+    cached = await request(stream=True)
+    cache_reads = 0
+    uncached = await request(stream=True)
+    cache_reads = 9000
+    explicit_cost = 0.123
+    authoritative = await request(stream=True)
+    assert all(r.status_code == 200 for r in (blocking, cached, uncached, authoritative))
+    if surface == "openai":
+        assert _chunks_from_sse(cached.text)[-1]["usage"]["prompt_tokens_details"]["cached_tokens"] == 9000
+    assert "_orca_meta" not in authoritative.text
+    fill = await request(deterministic=True)
+    hit = await request(deterministic=True)
+    assert fill.status_code == hit.status_code == 200
+    assert hit.headers["x-orca-cache"] == "HIT"
+    assert fake.acompletion.call_count == 5
+
+    async with session_mod._session_factory() as session:
+        rows = (await session.execute(select(RequestLog).order_by(RequestLog.created_at))).scalars().all()
+    assert [(row.is_streaming, row.input_tokens, row.output_tokens, row.cost_microcents) for row in rows] == [
+        (False, 10000, 100, 14750), (True, 10000, 100, 14750),
+        (True, 10000, 100, 26000), (True, 10000, 100, 123000),
+        (False, 10000, 100, 14750), (False, 10000, 100, 0),
+    ]
+    assert rows[-1].provider == "cache"
+    spend = await client.get("/v1/analytics/spend")
+    assert spend.status_code == 200
+    assert spend.json()["total_microcents"] == 193250
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("upstream_cost,billed_header,expected", [
+    pytest.param(0.123, None, 123000, id="positive-usage"),
+    # A bare zero may be an unpriced placeholder, not a free bill: keep
+    # the cache-aware estimate for token-bearing usage.
+    pytest.param(0, None, None, id="placeholder-zero"),
+    # OrcaRouter's exact response-header bill corroborates a genuine zero.
+    pytest.param(0, "0", 0, id="header-corroborated-zero"),
+    pytest.param(0, "0.0", 0, id="header-corroborated-zero-float"),
+    pytest.param(0, "0.05", 50000, id="positive-header-beats-zero-usage"),
+    pytest.param(0.123, "0", 123000, id="positive-usage-beats-zero-header"),
+    pytest.param(0, "not-a-number", None, id="malformed-header"),
+    # The header is the actual bill even when the body carries no cost.
+    pytest.param(None, "0", 0, id="header-only-zero"),
+    pytest.param(None, None, None, id="no-bill"),
+])
+async def test_hosted_upstream_cost_overrides_litellm_estimate_in_persisted_log(
+    stream_client, monkeypatch, stream, upstream_cost, billed_header, expected,
+):
+    """A positive hosted usage.cost_usd is billing truth; SDK-computed cost is an estimate."""
+    from types import SimpleNamespace
+
+    import httpx
+    from litellm.llms.openai.openai import OpenAIChatCompletion
+    from sqlalchemy import select
+
+    from app import router_cache
+    from packages.db import session as session_mod
+    from packages.db.models.request_log import RequestLog
+    from packages.litellm_adapter.client import OrcaLiteLLMClient
+
+    client, _ = stream_client
+    model = "gpt-5"
+    if expected is None:
+        from packages.litellm_adapter.catalog import CATALOG_BY_ID
+
+        price = CATALOG_BY_ID[model]
+        expected = int((1000 * price.input_cost_per_token + 9000 * price.cache_read_input_token_cost
+                        + 100 * price.output_cost_per_token) * 1_000_000)
+        assert expected > 0
+    adapter_responses = []
+    billed = {} if billed_header is None else {"X-OrcaRouter-beta-usd": billed_header}
+
+    def transport(request):
+        assert request.url.host == "provider.invalid"
+        assert request.headers["X-OrcaRouter-beta-usd"] == "response"
+        payload = json.loads(request.content)
+        usage = {"prompt_tokens": 10000, "completion_tokens": 100, "total_tokens": 10100,
+                 "prompt_tokens_details": {"cached_tokens": 9000}}
+        if upstream_cost is not None:
+            usage["cost_usd"] = upstream_cost
+        base = {"id": "chatcmpl-hosted-cost", "model": model, "created": 1}
+        if payload.get("stream"):
+            frames = [
+                {**base, "object": "chat.completion.chunk",
+                 "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": None}]},
+                {**base, "object": "chat.completion.chunk",
+                 "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+                {**base, "object": "chat.completion.chunk", "choices": [], "usage": usage},
+            ]
+            if upstream_cost is not None:
+                # LiteLLM retains this provisional bill before the final usage-only frame.
+                frames[1]["usage"] = {**usage, "cost_usd": 0.001}
+            data = "".join("data: " + json.dumps(frame) + "\n\n" for frame in frames) + "data: [DONE]\n\n"
+            return httpx.Response(200, headers={"content-type": "text/event-stream", **billed}, content=data)
+        return httpx.Response(200, headers=billed, json={**base, "object": "chat.completion", "usage": usage,
+                                       "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"},
+                                                    "finish_reason": "stop"}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as provider_http:
+        monkeypatch.setattr(OpenAIChatCompletion, "_get_async_http_client", staticmethod(lambda **kw: provider_http))
+        settings = SimpleNamespace(orcarouter_api_key="sk-test", orcarouter_base_url="https://provider.invalid/v1")
+        hosted = next(d for d in router_cache.build_deployments(env_keys={}, db_keys=[], settings=settings)
+                      if d.model_name == model)
+        adapter = OrcaLiteLLMClient([hosted], cooldown_time=0, allowed_fails=0,
+                                   enable_pre_call_checks=False, num_retries=0)
+        acompletion = adapter.acompletion
+
+        async def record_response(**kwargs):
+            response = await acompletion(**kwargs)
+            adapter_responses.append(response)
+            return response
+
+        monkeypatch.setattr(adapter, "acompletion", record_response)
+        monkeypatch.setattr(router_cache, "get_router", AsyncMock(return_value=adapter))
+        response = await client.post("/v1/chat/completions", json={
+            "model": model, "messages": [{"role": "user", "content": "hi"}], "stream": stream,
+        })
+    assert response.status_code == 200
+    if stream:
+        assert _chunks_from_sse(response.text)[-1]["usage"]["prompt_tokens"] == 10000
+        # LiteLLM rebuilds terminal usage and drops this extension there,
+        # but its retained provider usage still carries the exact cost.
+        if upstream_cost is not None:
+            bills = [getattr(getattr(chunk, "usage", None), "cost_usd", None)
+                     for chunk in adapter_responses[0].chunks]
+            assert [bill for bill in bills if bill is not None] == [0.001, upstream_cost]
+    else:
+        assert adapter_responses[0]["usage"].get("cost_usd") == upstream_cost
+        meta = adapter_responses[0]["_orca_meta"]
+        if billed_header is None:
+            assert meta["cost_usd"] > 0 and meta["cost_usd"] != upstream_cost
+            assert "hosted_cost_usd" not in meta
+    async with session_mod._session_factory() as session:
+        rows = (await session.execute(select(RequestLog))).scalars().all()
+    assert [(row.provider, row.is_streaming, row.cost_microcents) for row in rows] == [
+        ("orcarouter", stream, expected),
+    ]
+    spend = await client.get("/v1/analytics/spend")
+    assert spend.json()["total_microcents"] == expected
+
+
+@pytest.mark.parametrize("cost_path", ["observed", "retained"])
+@pytest.mark.parametrize("earlier,final,expected", [
+    pytest.param({}, {}, 1000, id="matching-counters"),
+    pytest.param({}, {"prompt_tokens": 2000}, 500, id="prompt-growth"),
+    pytest.param({}, {"prompt_tokens": 500}, 500, id="prompt-shrink"),
+    pytest.param({}, {"completion_tokens": 200}, 500, id="completion-growth"),
+    pytest.param({}, {"completion_tokens": 50}, 500, id="completion-shrink"),
+    pytest.param({"prompt_tokens": None}, {}, 500, id="missing-earlier-prompt"),
+    pytest.param({"completion_tokens": None}, {}, 500, id="missing-earlier-completion"),
+    pytest.param({}, {"prompt_tokens": None}, 500, id="missing-final-prompt"),
+    pytest.param({}, {"completion_tokens": None}, 500, id="missing-final-completion"),
+    pytest.param({"prompt_tokens": True}, {"prompt_tokens": 1}, 500, id="bool-counter"),
+    pytest.param({"prompt_tokens": 1000.0}, {}, 500, id="float-counter"),
+    pytest.param({}, {"cost_usd": 0}, 500, id="final-zero-is-not-billing"),
+    pytest.param({"cost_usd": 0}, {}, 500, id="recovered-zero-is-not-billing"),
+    pytest.param({}, {"cost_usd": 0.002}, 2000, id="latest-final-cost"),
+    pytest.param({"cost_usd": -1}, {}, 500, id="negative-history"),
+    pytest.param({"cost_usd": float("nan")}, {}, 500, id="nan-history"),
+    pytest.param({"cost_usd": float("inf")}, {}, 500, id="infinite-history"),
+    pytest.param({"cost_usd": True}, {}, 500, id="bool-history"),
+    pytest.param({"cost_usd": "0.001"}, {}, 500, id="malformed-history"),
+    pytest.param({}, {"cost_usd": -1}, 500, id="invalid-final-does-not-revive-history"),
+    pytest.param({}, {"cost_usd": float("nan")}, 500, id="nan-final-does-not-revive-history"),
+    pytest.param({}, {"cost_usd": False}, 500, id="bool-final-does-not-revive-history"),
+    pytest.param([{}, {"cost_usd": 0.002}], {}, 2000, id="latest-retained-cost"),
+    pytest.param([{}, {"cost_usd": 0}], {}, 500, id="latest-retained-zero-does-not-revive-history"),
+    pytest.param([{}, {"cost_usd": -1}], {}, 500, id="latest-retained-invalid"),
+    pytest.param([{}, {"prompt_tokens": 500, "cost_usd": 0.003}], {}, 500,
+                 id="latest-retained-mismatch-does-not-revive-older-match"),
+    pytest.param({"cost_usd": None}, {"cost": 0.25}, 500, id="local-cost-is-not-billing"),
+    pytest.param({"prompt_tokens_details": {"cached_tokens": 900}},
+                 {"prompt_tokens_details": {"cached_tokens": 0}}, 500, id="cache-read-changed"),
+    pytest.param({"cache_read_input_tokens": 900},
+                 {"prompt_tokens_details": {"cached_tokens": 0}}, 500, id="cache-read-alias-changed"),
+    pytest.param({"cache_creation_input_tokens": 100},
+                 {"prompt_tokens_details": {"cache_write_tokens": 200}}, 500, id="cache-write-changed"),
+    pytest.param({"cache_read_input_tokens": 900},
+                 {"prompt_tokens_details": {"cached_tokens": 900}}, 1000, id="matching-cache-alias"),
+    pytest.param({"cache_read_input_tokens": 900, "prompt_tokens_details": {"cached_tokens": 800}},
+                 {"cache_read_input_tokens": 900}, 500, id="conflicting-cache-aliases"),
+])
+async def test_recovered_stream_bill_matches_final_usage_in_sql_and_spend(
+    stream_client, cost_path, earlier, final, expected,
+):
+    """Counter-only terminal rebuilds must not borrow another usage frame's bill."""
+    from types import SimpleNamespace
+
+    from sqlalchemy import select
+
+    from packages.db import session as session_mod
+    from packages.db.models.request_log import RequestLog
+
+    client, fake = stream_client
+    history = [{"prompt_tokens": 1000, "completion_tokens": 100, "cost_usd": 0.001, **item}
+               for item in (earlier if isinstance(earlier, list) else [earlier])]
+    terminal = {"prompt_tokens": 1000, "completion_tokens": 100, **final}
+    history = [{key: value for key, value in item.items() if value is not None} for item in history]
+    terminal = {key: value for key, value in terminal.items() if value is not None}
+
+    class Stream:
+        # Real SDK history contains typed usage objects. The observed path
+        # intentionally has no retained history to rescue broken aggregation.
+        chunks = [SimpleNamespace(usage=SimpleNamespace(**item)) for item in history] if cost_path == "retained" else []
+
+        async def __aiter__(self):
+            if cost_path == "observed":
+                for previous in history:
+                    yield {"model": "gpt-4o-mini", "choices": [], "usage": previous}
+            yield {"model": "gpt-4o-mini", "choices": [], "usage": terminal,
+                   "_orca_meta": {"provider": "openai", "cost_usd": 0.0005}}
+
+    fake.acompletion.side_effect = lambda **kwargs: Stream()
+    response = await client.post("/v1/chat/completions", json={
+        "model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}], "stream": True,
+    })
+    assert response.status_code == 200
+    async with session_mod._session_factory() as session:
+        rows = (await session.execute(select(RequestLog))).scalars().all()
+    assert [(row.input_tokens, row.output_tokens, row.cost_microcents) for row in rows] == [
+        (terminal.get("prompt_tokens", 0), terminal.get("completion_tokens", 0), expected),
+    ]
+    spend = await client.get("/v1/analytics/spend")
+    assert spend.status_code == 200
+    assert spend.json()["total_microcents"] == expected
+
+
+_SEEN, _RAW, _BOTH = "seen", "raw", "both"
+
+
+@pytest.mark.parametrize("events,final,expected", [
+    pytest.param([("prefilled", {"cost_usd": 0.001}), (_BOTH, {"cost_usd": 0.003})], {}, 3000,
+                 id="live-revision-supersedes-prefilled-bill"),
+    pytest.param([(_BOTH, {"cost_usd": 0.001}), (_RAW, {"cost_usd": 0.002})], {}, 2000,
+                 id="newer-raw-bill-beats-stale-observed"),
+    pytest.param([(_SEEN, {"cost_usd": 0.001}), (_RAW, {"cost_usd": 0.002})], {}, 2000,
+                 id="newer-raw-bill-beats-unretained-observed"),
+    pytest.param([(_RAW, {"cost_usd": 0.002}), (_BOTH, {"cost_usd": 0.003})], {}, 3000,
+                 id="newer-observed-bill-beats-stale-raw"),
+    pytest.param([(_RAW, {"cost_usd": 0.002}), (_SEEN, {"cost_usd": 0.003})], {}, 3000,
+                 id="newer-unretained-observed-beats-live-stale-raw"),
+    pytest.param([(_RAW, {"cost_usd": 0.002}), (_SEEN, {"cost_usd": 0.002})], {}, 2000,
+                 id="unretained-observed-agreeing-with-raw"),
+    pytest.param([(_RAW, {"cost_usd": 0.002}), (_BOTH, {"cost_usd": -1})], {}, 500,
+                 id="newer-invalid-observed-does-not-revive-stale-raw"),
+    pytest.param([(_RAW, {"cost_usd": 0.002}), (_BOTH, {"cost_usd": 0})], {}, 500,
+                 id="newer-zero-observed-does-not-revive-stale-raw"),
+    pytest.param([(_RAW, {"cost_usd": 0.002}), (_BOTH, {"prompt_tokens": 500, "cost_usd": 0.003})], {}, 500,
+                 id="newer-mismatched-observed-does-not-revive-stale-raw"),
+    pytest.param([(_RAW, {"cost_usd": 0.002}), (_SEEN, {"cost_usd": -1})], {}, 500,
+                 id="unretained-invalid-observed-does-not-revive-raw"),
+    pytest.param([(_BOTH, {"cost_usd": 0.001}), (_RAW, {"cost_usd": -1})], {}, 500,
+                 id="newer-invalid-raw-does-not-revive-observed"),
+    pytest.param([(_BOTH, {"cost_usd": 0.001}), (_RAW, {"cost_usd": 0})], {}, 500,
+                 id="newer-zero-raw-does-not-revive-observed"),
+    pytest.param([(_BOTH, {"cost_usd": 0.001}), (_RAW, {"prompt_tokens": 500, "cost_usd": 0.003})], {}, 500,
+                 id="newer-mismatched-raw-does-not-revive-observed"),
+    pytest.param([(_BOTH, {"cost_usd": 0.001}), (_RAW, {})], {}, 1000,
+                 id="newer-unbilled-raw-keeps-observed"),
+    pytest.param([(_BOTH, {"cost_usd": 0.001}), (_RAW, {"cost_usd": 0.002})], {"cost_usd": 0.004}, 4000,
+                 id="final-explicit-bill-wins"),
+    pytest.param([(_BOTH, {"cost_usd": 0.001}), (_RAW, {"cost_usd": 0.002})], {"cost_usd": -1}, 500,
+                 id="final-invalid-bill-blocks-both-histories"),
+])
+async def test_mixed_observed_and_retained_bills_use_newest_in_sql_and_spend(
+    stream_client, events, final, expected,
+):
+    """Observed (dumped) and raw retained usage interleave; the newest bill wins.
+
+    Mirrors the pinned LiteLLM wrapper lifecycle: a frame is appended to
+    `chunks` before it is returned, and usage-only provider frames are kept
+    in `chunks` without ever reaching the caller.
+    """
+    from types import SimpleNamespace
+
+    from sqlalchemy import select
+
+    from packages.db import session as session_mod
+    from packages.db.models.request_log import RequestLog
+
+    client, fake = stream_client
+    terminal = {"prompt_tokens": 1000, "completion_tokens": 100, **final}
+
+    class Stream:
+        def __init__(self):
+            self.chunks = [
+                SimpleNamespace(usage=SimpleNamespace(**{**terminal, **fields}))
+                for kind, fields in events if kind == "prefilled"
+            ]
+
+        async def __aiter__(self):
+            for kind, overrides in events:
+                usage = {"prompt_tokens": 1000, "completion_tokens": 100, **overrides}
+                if kind in (_RAW, _BOTH):
+                    self.chunks.append(SimpleNamespace(usage=SimpleNamespace(**usage)))
+                if kind in (_SEEN, _BOTH):
+                    yield {"model": "gpt-4o-mini", "choices": [], "usage": usage}
+            yield {"model": "gpt-4o-mini", "choices": [], "usage": terminal,
+                   "_orca_meta": {"provider": "openai", "cost_usd": 0.0005}}
+
+    fake.acompletion.side_effect = lambda **kwargs: Stream()
+    response = await client.post("/v1/chat/completions", json={
+        "model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}], "stream": True,
+    })
+    assert response.status_code == 200
+    async with session_mod._session_factory() as session:
+        rows = (await session.execute(select(RequestLog))).scalars().all()
+    assert [(row.input_tokens, row.output_tokens, row.cost_microcents) for row in rows] == [
+        (1000, 100, expected),
+    ]
+    spend = await client.get("/v1/analytics/spend")
+    assert spend.status_code == 200
+    assert spend.json()["total_microcents"] == expected
+
+
+async def test_real_litellm_sdk_cached_stream_matches_blocking_and_uncached_control(stream_client, monkeypatch):
+    """Real adapter + Router + OpenAI SDK; only HTTP transport is replaced."""
+    import httpx
+    from litellm.llms.openai.openai import OpenAIChatCompletion
+    from sqlalchemy import select
+
+    from app import router_cache
+    from packages.db import session as session_mod
+    from packages.db.models.request_log import RequestLog
+    from packages.litellm_adapter.catalog import CATALOG_BY_ID
+    from packages.litellm_adapter.client import OrcaLiteLLMClient
+    from packages.litellm_adapter.types import ProviderDeployment
+
+    client, _ = stream_client
+    model = "gpt-4o-2024-08-06"
+    reads = 9000
+    sent = []
+
+    def transport(request):
+        assert request.url.host == "provider.invalid"
+        payload = json.loads(request.content)
+        sent.append(payload)
+        usage = {"prompt_tokens": 10000, "completion_tokens": 100, "total_tokens": 10100,
+                 "prompt_tokens_details": {"cached_tokens": reads}}
+        base = {"id": "chatcmpl-cost", "model": model, "created": 1}
+        if payload.get("stream"):
+            frames = [
+                {**base, "object": "chat.completion.chunk",
+                 "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": None}]},
+                {**base, "object": "chat.completion.chunk",
+                 "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+                {**base, "object": "chat.completion.chunk", "choices": [], "usage": usage},
+            ]
+            data = "".join("data: " + json.dumps(frame) + "\n\n" for frame in frames) + "data: [DONE]\n\n"
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=data)
+        return httpx.Response(200, json={**base, "object": "chat.completion", "usage": usage,
+                                       "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"},
+                                                    "finish_reason": "stop"}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as provider_http:
+        monkeypatch.setattr(OpenAIChatCompletion, "_get_async_http_client", staticmethod(lambda **kw: provider_http))
+        adapter = OrcaLiteLLMClient([
+            ProviderDeployment(model_name=model, litellm_model="openai/" + model,
+                               api_key="sk-test", provider="openai", api_base="https://provider.invalid/v1"),
+        ], cooldown_time=0, allowed_fails=0, enable_pre_call_checks=False, num_retries=0)
+        monkeypatch.setattr(router_cache, "get_router", AsyncMock(return_value=adapter))
+        payload = {"model": model, "messages": [{"role": "user", "content": "hi"}]}
+        blocking = await client.post("/v1/chat/completions", json=payload)
+        cached = await client.post("/v1/chat/completions", json={**payload, "stream": True})
+        reads = 0
+        uncached = await client.post("/v1/chat/completions", json={**payload, "stream": True})
+    assert all(r.status_code == 200 for r in (blocking, cached, uncached))
+    assert len(sent) == 3
+    assert _chunks_from_sse(cached.text)[-1]["usage"]["prompt_tokens_details"]["cached_tokens"] == 9000
+
+    priced = CATALOG_BY_ID[model]
+    cached_cost = int((1000 * priced.input_cost_per_token + 9000 * priced.cache_read_input_token_cost
+                       + 100 * priced.output_cost_per_token) * 1_000_000)
+    full_cost = int((10000 * priced.input_cost_per_token + 100 * priced.output_cost_per_token) * 1_000_000)
+    async with session_mod._session_factory() as session:
+        rows = (await session.execute(select(RequestLog).order_by(RequestLog.created_at))).scalars().all()
+    assert [row.cost_microcents for row in rows] == [cached_cost, cached_cost, full_cost]
+    assert all(row.provider == "openai" for row in rows)
+    spend = await client.get("/v1/analytics/spend")
+    assert spend.json()["total_microcents"] == 2 * cached_cost + full_cost
+
+
 async def test_streaming_returns_sse_content_type(stream_client):
     client, _ = stream_client
     r = await client.post(
