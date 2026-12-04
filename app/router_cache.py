@@ -305,6 +305,7 @@ async def get_router(session) -> object:
             allowed_fails=settings.router_allowed_fails,
             enable_pre_call_checks=settings.router_pre_call_checks,
             num_retries=inputs.num_retries,
+            timeout=settings.router_timeout_seconds,
         )
         if settings.orca_desktop_mode:
             _watch_free_refusals()
