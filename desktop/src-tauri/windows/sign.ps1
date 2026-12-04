@@ -135,6 +135,19 @@ function Invoke-ESigner([string] $path) {
   $out = Join-Path $Temp ("esigner-out-" + [guid]::NewGuid().ToString('N'))
   New-Item -ItemType Directory $out | Out-Null
   $name = Split-Path $path -Leaf
+  # CodeSignTool picks the file format from the extension and refuses .tmp,
+  # which is what makensis names the uninstaller while it builds it (and it
+  # reads the signed file back from that same path). So send a copy named
+  # .exe and write the signed bytes back over the original path.
+  $src = $path
+  $stage = $null
+  if ([IO.Path]::GetExtension($path) -ine '.exe') {
+    $stage = Join-Path $Temp ("esigner-in-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory $stage | Out-Null
+    $src = Join-Path $stage ([IO.Path]::GetFileNameWithoutExtension($path) + '.exe')
+    Copy-Item -LiteralPath $path -Destination $src
+  }
+  $srcName = Split-Path $src -Leaf
   for ($attempt = 1; $attempt -le 3; $attempt++) {
     # One TOTP code per 30 s: never present the same code twice, across
     # Tauri's separate calls too.
@@ -148,16 +161,18 @@ function Invoke-ESigner([string] $path) {
       '-Xmx1024M', '-jar', $jar.FullName, 'sign',
       "-username=$env:ES_USERNAME", "-password=$env:ES_PASSWORD",
       "-credential_id=$env:ES_CREDENTIAL_ID", "-totp_secret=$env:ES_TOTP_SECRET",
-      "-input_file_path=$path", "-output_dir_path=$out")
+      "-input_file_path=$src", "-output_dir_path=$out")
     Write-Host $text
-    $signed = Join-Path $out $name
+    $signed = Join-Path $out $srcName
     if ($text -notmatch 'Error|Exception' -and (Test-Path $signed) -and (Get-Item $signed).Length -gt 0) {
-      Copy-Item $signed $path -Force
+      Copy-Item $signed -Destination $path -Force
       Remove-Item -Recurse -Force $out
+      if ($stage) { Remove-Item -Recurse -Force $stage }
       return
     }
   }
   Remove-Item -Recurse -Force $out -ErrorAction SilentlyContinue
+  if ($stage) { Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue }
   Fail "eSigner did not sign $name"
 }
 
