@@ -1,0 +1,509 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<style>
+:root {
+  --brand: #2D7FF9; --brand-deep: #1B5FCC; --brand-soft: #EAF2FF;
+  --ink: #0A0F1C; --ink-2: #5B6B82; --ink-3: #98A4B6; --line: #E4E9F0;
+  --ok: #10B981; --warn: #F59E0B;
+  --grad: linear-gradient(100deg, #1B5FCC 0%, #2D7FF9 45%, #38BDF8 100%);
+  --shadow-xl: 0 60px 120px -40px rgba(15, 23, 42, .28), 0 18px 40px -20px rgba(15, 23, 42, .14), 0 0 0 1px rgba(15, 23, 42, .05);
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { width: 1080px; height: 1920px; overflow: hidden; background: #FBFCFE; }
+body { font-family: "Inter", sans-serif; color: var(--ink); -webkit-font-smoothing: antialiased; }
+#stage { position: absolute; inset: 0; overflow: hidden; }
+#bg { position: absolute; inset: 0; background: linear-gradient(180deg, #F5F8FE 0%, #FBFCFE 40%, #FFFFFF 100%); }
+.tint { position: absolute; width: 1500px; height: 1500px; border-radius: 50%; left: -210px; }
+#t1 { top: -620px; background: radial-gradient(closest-side, rgba(45,127,249,.13), rgba(45,127,249,0)); }
+#t2 { top: 900px; background: radial-gradient(closest-side, rgba(56,189,248,.08), rgba(56,189,248,0)); }
+
+.scene { position: absolute; inset: 0; display: none; transform-origin: 50% 45%; }
+.abs { position: absolute; }
+.cx { left: 0; right: 0; margin-left: auto; margin-right: auto; width: max-content; }
+.eyebrow { font: 600 34px/1 "Inter"; letter-spacing: -0.01em; color: var(--brand); text-align: center; }
+.h { font-family: "Inter Display", "Inter", sans-serif; font-weight: 700; letter-spacing: -0.045em; line-height: 1.04; text-align: center; color: var(--ink); }
+.h .l { display: block; }
+.sub { font: 500 40px/1.35 "Inter"; letter-spacing: -0.015em; color: var(--ink-2); text-align: center; }
+.grad { background: var(--grad); background-size: 200% 100%; -webkit-background-clip: text; background-clip: text; color: transparent; padding-bottom: .06em; }
+.gray { color: #A9B3C3; }
+
+/* 1 hook */
+.tiles { top: 560px; display: flex; gap: 30px; }
+.tile { width: 138px; display: flex; flex-direction: column; align-items: center; gap: 22px; }
+.tile .sq { width: 138px; height: 138px; border-radius: 34px; background: #fff; display: grid; place-items: center; box-shadow: 0 24px 50px -20px rgba(15,23,42,.25), 0 0 0 1px rgba(15,23,42,.05); }
+.tile .sq img { width: 80px; height: 80px; }
+.tile .q { font: 600 34px/1 "Inter"; color: #A9B3C3; letter-spacing: -0.01em; }
+
+/* 2 reveal */
+.glow { width: 900px; height: 900px; border-radius: 50%; background: radial-gradient(closest-side, rgba(45,127,249,.20), rgba(45,127,249,0)); }
+.icon { width: 340px; height: 340px; filter: drop-shadow(0 40px 60px rgba(27,95,204,.22)); }
+.wm { font: 700 96px/1 "Inter Display"; letter-spacing: -0.045em; display: flex; align-items: center; gap: 18px; }
+.wm b { font-weight: 700; color: var(--brand); margin-left: -18px; }
+.wm i { font: 700 30px/1 "Inter"; font-style: normal; letter-spacing: .08em; color: #fff; background: var(--brand-deep); padding: 10px 14px; border-radius: 12px; position: relative; top: 4px; }
+
+/* windows */
+.win { position: absolute; background: #fff; border-radius: 34px; overflow: hidden; box-shadow: var(--shadow-xl); }
+.chrome { position: absolute; left: 0; right: 0; top: 0; height: 56px; display: flex; align-items: center; gap: 12px; padding: 0 24px; background: rgba(247,249,252,.96); border-bottom: 1px solid var(--line); z-index: 4; }
+.chrome span { width: 16px; height: 16px; border-radius: 50%; background: #FF5F57; }
+.chrome span:nth-child(2) { background: #FEBC2E; } .chrome span:nth-child(3) { background: #28C840; }
+.chrome em { position: absolute; left: 0; right: 0; text-align: center; font: 600 22px/1 "Inter"; font-style: normal; color: #6B7A90; pointer-events: none; }
+
+/* 3 install */
+.finder { left: 110px; top: 640px; width: 860px; height: 520px; }
+.finder .body { position: absolute; inset: 56px 0 0 0; background: linear-gradient(180deg, #FFFFFF, #F6F9FD); }
+.dragicon { position: absolute; width: 190px; height: 190px; }
+.lbl { position: absolute; font: 600 28px/1 "Inter"; color: var(--ink-2); text-align: center; width: 300px; }
+.folder { position: absolute; left: 560px; top: 120px; width: 200px; height: 170px; }
+.folder .back { position: absolute; left: 0; top: 0; width: 86px; height: 34px; border-radius: 12px 12px 0 0; background: #8CB8FF; }
+.folder .front { position: absolute; left: 0; top: 22px; width: 200px; height: 148px; border-radius: 18px; background: linear-gradient(180deg, #A9CBFF, #6FA6FF); box-shadow: inset 0 2px 0 rgba(255,255,255,.5); display: grid; place-items: center; }
+.folder .front svg { width: 70px; height: 70px; opacity: .9; }
+.ok { position: absolute; width: 64px; height: 64px; border-radius: 50%; background: var(--ok); display: grid; place-items: center; box-shadow: 0 10px 24px -8px rgba(16,185,129,.7); }
+.arrow { position: absolute; left: 360px; top: 190px; width: 140px; height: 40px; }
+.plat { top: 1230px; display: flex; gap: 18px; }
+.pill { font: 600 32px/1 "Inter"; color: var(--ink); padding: 20px 30px; border-radius: 999px; background: #fff; box-shadow: 0 14px 30px -16px rgba(15,23,42,.3), 0 0 0 1px rgba(15,23,42,.06); display: flex; align-items: center; gap: 12px; }
+.pill small { font: 500 26px/1 "JetBrains Mono"; color: var(--ink-2); }
+.no { font: 700 104px/1.12 "Inter Display"; letter-spacing: -0.045em; color: #B7C0CE; text-align: center; }
+
+/* 4 setup */
+.setupwin { left: 90px; top: 640px; width: 900px; height: 980px; }
+.vp { position: absolute; left: 0; top: 56px; width: 900px; height: 924px; overflow: hidden; background: #F7F9FC; }
+.camlayer { position: absolute; left: 0; top: 0; width: 600px; transform-origin: 0 0; }
+.camlayer > img { width: 600px; display: block; }
+.spot { position: absolute; border-radius: 12px; pointer-events: none; }
+.sweep { position: absolute; left: 64px; width: 472px; height: 90px; border-radius: 12px;
+  background: linear-gradient(180deg, rgba(45,127,249,0), rgba(45,127,249,.16), rgba(45,127,249,0)); }
+.donelayer { position: absolute; left: 0; top: 0; width: 900px; }
+.foundpill { font: 600 30px/1 "Inter"; color: var(--ink); background: #fff; padding: 16px 24px; border-radius: 999px; display: flex; align-items: center; gap: 12px; box-shadow: 0 16px 34px -14px rgba(15,23,42,.35), 0 0 0 1px rgba(15,23,42,.06); }
+.foundpill i { width: 14px; height: 14px; border-radius: 50%; background: var(--ok); display: inline-block; }
+.marquee { top: 1665px; width: 1080px; overflow: hidden; white-space: nowrap; font: 600 36px/1 "Inter"; color: #A9B3C3; letter-spacing: -0.01em;
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 15%, #000 85%, transparent); }
+.cursor { position: absolute; left: 0; top: 0; width: 46px; height: 60px; z-index: 30; filter: drop-shadow(0 6px 10px rgba(0,0,0,.25)); }
+
+/* 5 menu bar desk */
+.screen { left: 40px; top: 600px; width: 1000px; height: 1060px; border-radius: 44px; overflow: hidden; box-shadow: var(--shadow-xl); background: #DCE8FB; }
+.desk { position: absolute; left: 0; top: 0; width: 1000px; height: 1060px; transform-origin: 0 0; }
+.wall { position: absolute; left: -500px; top: -500px; width: 2000px; height: 2060px;
+  background: radial-gradient(40% 35% at 30% 40%, rgba(45,127,249,.35), transparent 70%), radial-gradient(45% 40% at 75% 70%, rgba(56,189,248,.30), transparent 70%), linear-gradient(160deg, #E8F0FF, #CFE0FF 60%, #E6F4FF); }
+.mbar { position: absolute; left: 0; top: 0; width: 1000px; height: 58px; display: flex; align-items: center; gap: 26px; padding: 0 26px; background: rgba(255,255,255,.62);
+  font: 600 25px/1 "Inter"; color: #1F2A3D; backdrop-filter: blur(20px); border-bottom: 1px solid rgba(255,255,255,.6); }
+.mbar .m { color: #2B3850; font-weight: 500; }
+.mbar .sp { margin-left: auto; display: flex; align-items: center; gap: 10px; padding: 6px 12px; border-radius: 9px; background: rgba(255,255,255,.85); font: 700 26px/1 "Inter"; font-variant-numeric: tabular-nums; }
+.mbar .sp img { width: 32px; height: 32px; border-radius: 7px; }
+.pwrap { position: absolute; left: 216px; top: 72px; width: 760px; height: 1300px; border-radius: 26px; overflow: hidden; box-shadow: 0 40px 80px -30px rgba(15,23,42,.45), 0 0 0 1px rgba(15,23,42,.06); background: #fff; }
+.pwrap img { position: absolute; left: 0; top: 0; width: 760px; }
+.barov { position: absolute; left: 33.8px; top: 297.7px; width: 691.7px; height: 16.2px; border-radius: 8.1px; background: #DFE8F8; overflow: hidden; }
+.barov div { height: 100%; border-radius: 8.1px; }
+.notif { position: absolute; left: 330px; top: 74px; width: 650px; display: flex; gap: 20px; padding: 24px 26px; border-radius: 30px; z-index: 10;
+  background: rgba(250,251,253,.94); backdrop-filter: blur(20px); box-shadow: 0 30px 60px -20px rgba(15,23,42,.4), 0 0 0 1px rgba(15,23,42,.06); }
+.notif img { width: 72px; height: 72px; border-radius: 17px; flex: none; }
+.notif .app { font: 600 20px/1 "Inter"; letter-spacing: .04em; color: #8A99B2; display: flex; justify-content: space-between; margin-bottom: 8px; }
+.notif .t { font: 700 29px/1.2 "Inter"; letter-spacing: -0.01em; }
+.notif .b { font: 500 24px/1.3 "Inter"; color: var(--ink-2); margin-top: 5px; }
+.pause { position: absolute; left: 60px; top: 860px; width: 880px; display: flex; align-items: center; gap: 22px; padding: 30px 32px; border-radius: 30px; z-index: 9;
+  background: rgba(255,255,255,.96); box-shadow: 0 30px 60px -20px rgba(15,23,42,.4), 0 0 0 1px rgba(15,23,42,.06); font: 600 33px/1.25 "Inter"; }
+.cb { width: 56px; height: 56px; flex: none; border-radius: 14px; border: 3px solid #C2CCDA; display: grid; place-items: center; }
+.demo { top: 1690px; font: 600 22px/1 "Inter"; letter-spacing: .12em; color: #B4BECC; }
+
+/* 7 bento */
+.bento { position: absolute; left: 60px; top: 520px; width: 960px; display: grid; grid-template-columns: 1fr 1fr; gap: 24px; }
+.card { background: #fff; border-radius: 40px; padding: 44px 44px; box-shadow: 0 30px 60px -34px rgba(15,23,42,.3), 0 0 0 1px rgba(15,23,42,.05); position: relative; overflow: hidden; }
+.card.wide { grid-column: span 2; }
+.card .k { font: 700 76px/1 "Inter Display"; letter-spacing: -0.04em; }
+.card .d { font: 500 30px/1.3 "Inter"; color: var(--ink-2); margin-top: 14px; }
+.card .ic { width: 84px; height: 84px; border-radius: 24px; background: var(--brand-soft); display: grid; place-items: center; margin-bottom: 30px; }
+.card .ic svg { width: 50px; height: 50px; }
+.card.dark { background: #0A0F1C; color: #fff; }
+.card.dark .d { color: #9FB0CC; }
+.lrow { display: flex; gap: 18px; margin-top: 34px; width: max-content; }
+.lrow .sq { width: 96px; height: 96px; border-radius: 26px; background: #fff; display: grid; place-items: center; box-shadow: 0 10px 24px -12px rgba(15,23,42,.3), 0 0 0 1px rgba(15,23,42,.06); flex: none; }
+.lrow .sq img { width: 56px; height: 56px; }
+
+/* 8 cta */
+.btn { font: 600 48px/1 "Inter"; letter-spacing: -0.01em; color: #fff; background: var(--brand-deep); padding: 34px 64px; border-radius: 999px; box-shadow: 0 24px 50px -18px rgba(27,95,204,.65); }
+.url { font: 600 36px/1 "Inter"; color: var(--brand-deep); }
+.foot { font: 500 22px/1.45 "Inter"; color: #A9B3C3; text-align: center; width: 880px; }
+</style></head>
+<body>
+<div id="stage">
+<div id="bg"><div class="tint" id="t1"></div><div class="tint" id="t2"></div></div>
+
+<!-- 1 · HOOK 0–4 -->
+<section class="scene" id="s1" data-start="0" data-end="4">
+  <div class="abs cx tiles" id="tiles">
+    <div class="tile" data-t="0.15" data-anim="rise"><div class="sq"><img src="assets/agents/claude-code.svg"></div><div class="q" data-t="2.3" data-anim="fade">$ ?</div></div>
+    <div class="tile" data-t="0.30" data-anim="rise"><div class="sq"><img src="assets/agents/codex.svg"></div><div class="q" data-t="2.4" data-anim="fade">$ ?</div></div>
+    <div class="tile" data-t="0.45" data-anim="rise"><div class="sq"><img src="assets/agents/gemini-cli.svg"></div><div class="q" data-t="2.5" data-anim="fade">$ ?</div></div>
+    <div class="tile" data-t="0.60" data-anim="rise"><div class="sq"><img src="assets/agents/opencode.svg"></div><div class="q" data-t="2.6" data-anim="fade">$ ?</div></div>
+    <div class="tile" data-t="0.75" data-anim="rise"><div class="sq"><img src="assets/agents/cursor.svg"></div><div class="q" data-t="2.7" data-anim="fade">$ ?</div></div>
+  </div>
+  <div class="abs cx h" style="top:900px;font-size:118px">
+    <span class="l" data-t="0.0" data-out="1.85" data-sfx="soft">You run five</span>
+    <span class="l" data-t="0.3" data-out="1.85">coding agents.</span>
+  </div>
+  <div class="abs cx h" style="top:880px;font-size:118px">
+    <span class="l" data-t="2.05" data-sfx="soft">Which one is</span>
+    <span class="l" data-t="2.3">spending</span>
+    <span class="l grad" data-t="2.55">your money?</span>
+  </div>
+</section>
+
+<!-- 2 · REVEAL 4–8 -->
+<section class="scene" id="s2" data-start="4" data-end="8">
+  <div class="abs cx glow" id="glow" style="top:120px"></div>
+  <img class="abs cx icon" src="assets/app-icon.png" style="top:300px" data-t="4.0" data-anim="icon">
+  <div class="abs cx wm" style="top:700px" data-t="4.45" data-anim="rise"><span>Orca</span><b>Router</b><i>LITE</i></div>
+  <div class="abs cx h" style="top:900px;font-size:100px;line-height:1.1">
+    <span class="l" data-t="5.1" data-sfx="soft">One installer.</span>
+    <span class="l" data-t="5.55">Every agent.</span>
+    <span class="l grad" data-t="6.0">Every model.</span>
+  </div>
+  <div class="abs cx sub" style="top:1290px" data-t="6.7" data-anim="rise">The only gateway client<br>your coding agents need.</div>
+</section>
+
+<!-- 3 · INSTALL 8–14 -->
+<section class="scene" id="s3" data-start="8" data-end="14">
+  <div class="abs cx eyebrow" style="top:330px" data-t="8.0" data-out="11.85" data-anim="rise">Install</div>
+  <div class="abs cx h" style="top:395px;font-size:112px">
+    <span class="l" data-t="8.1" data-out="11.85">Drag. Drop. <span class="grad">Done.</span></span>
+  </div>
+  <div class="win finder" id="finder" data-t="8.3" data-out="11.85" data-anim="window">
+    <div class="chrome"><span></span><span></span><span></span><em>OrcaRouter Lite</em></div>
+    <div class="body">
+      <img class="dragicon" id="ghost" src="assets/app-icon.png" style="left:95px;top:95px;opacity:.35">
+      <svg class="arrow" viewBox="0 0 140 40" fill="none" stroke="#B4BECC" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><path d="M6 20h120M108 6l18 14-18 14"/></svg>
+      <div class="folder" id="folder"><div class="back"></div><div class="front">
+        <svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round"><path d="M12 3l-7 15M12 3l7 15M7.5 13h9"/></svg></div></div>
+      <div class="ok" id="okb" style="left:722px;top:262px;opacity:0"><svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></div>
+      <div class="lbl" style="left:40px;top:320px">OrcaRouter Lite</div>
+      <div class="lbl" style="left:510px;top:320px">Applications</div>
+      <img class="dragicon" id="dragicon" src="assets/app-icon.png" style="left:95px;top:95px">
+    </div>
+  </div>
+  <div class="abs cx plat" data-t="10.3" data-out="11.85" data-anim="rise">
+    <div class="pill">macOS <small>.dmg</small></div>
+    <div class="pill">Windows <small>.exe</small></div>
+    <div class="pill">Linux <small>.deb</small></div>
+  </div>
+  <div class="abs cx sub" style="top:1360px;font-size:32px" data-t="10.6" data-out="11.85" data-anim="rise">Also on Homebrew and winget.</div>
+  <div class="abs cx" style="top:610px">
+    <div class="no" data-t="12.0" data-anim="rise" data-sfx="soft">No server.</div>
+    <div class="no" data-t="12.3" data-anim="rise">No Docker.</div>
+    <div class="no" data-t="12.6" data-anim="rise">No database.</div>
+  </div>
+  <div class="abs cx h" style="top:1080px;font-size:128px" data-t="13.0" data-anim="rise" data-sfx="soft"><span class="grad">Just the app.</span></div>
+</section>
+
+<!-- 4 · SETUP 14–26 -->
+<section class="scene" id="s4" data-start="14" data-end="26">
+  <div class="abs cx eyebrow" style="top:300px" data-t="14.0" data-anim="rise">Setup</div>
+  <div class="abs cx h" style="top:360px;font-size:96px"><span class="l" data-t="14.1" data-out="16.85" data-sfx="soft">Finds every agent.</span></div>
+  <div class="abs cx sub" style="top:480px" data-t="14.35" data-out="16.85" data-anim="rise">And connects them for you.</div>
+  <div class="abs cx h" style="top:360px;font-size:96px"><span class="l" data-t="17.0" data-out="19.85" data-sfx="soft">One key. <span class="grad">160+ models.</span></span></div>
+  <div class="abs cx sub" style="top:480px" data-t="17.25" data-out="19.85" data-anim="rise">With failover between providers.</div>
+  <div class="abs cx h" style="top:360px;font-size:96px"><span class="l" data-t="20.0" data-out="21.85" data-sfx="soft">Free models first.</span></div>
+  <div class="abs cx sub" style="top:480px" data-t="20.25" data-out="21.85" data-anim="rise">Paid ones only when you choose.</div>
+  <div class="abs cx h" style="top:360px;font-size:96px"><span class="l" data-t="22.0" data-out="23.85" data-sfx="soft">One click.</span></div>
+  <div class="abs cx sub" style="top:480px" data-t="22.25" data-out="23.85" data-anim="rise">Each agent's settings are backed up first.</div>
+  <div class="abs cx h" style="top:360px;font-size:96px"><span class="l grad" data-t="24.0">Under a minute.</span></div>
+  <div class="abs cx sub" style="top:480px" data-t="24.25" data-anim="rise">From download to every agent connected.</div>
+
+  <div class="win setupwin" id="setupwin" data-t="14.15" data-anim="window">
+    <div class="chrome"><span></span><span></span><span></span><em>Set up OrcaRouter Lite</em></div>
+    <div class="vp">
+      <div class="camlayer" id="camlayer">
+        <img src="assets/setup-full.png">
+        <div class="sweep" id="sweep"></div>
+        <div class="spot" id="spot"></div>
+        <div class="spot" id="pillring" style="left:247px;top:977px;width:90px;height:22px;border-radius:7px;opacity:0;box-shadow:0 0 0 2.5px #10B981, 0 0 14px 4px rgba(16,185,129,.35)"></div>
+      </div>
+      <div class="donelayer" id="donelayer" style="opacity:0"><img src="assets/setup-done.png" style="width:900px;display:block;margin-top:-45px"></div>
+    </div>
+  </div>
+  <div class="abs foundpill" id="found" style="left:650px;top:568px;opacity:0;z-index:5"><i></i><span id="foundtxt">0 agents found</span></div>
+  <div class="abs marquee" id="marquee" style="opacity:0"><span id="mq"></span></div>
+  <svg class="cursor" id="cursor" viewBox="0 0 28 36" style="opacity:0"><path d="M3 2 L3 29 L9.5 23 L14 33.5 L18.5 31.5 L14 21.5 L23 21.5 Z" fill="#0A0F1C" stroke="#fff" stroke-width="2" stroke-linejoin="round"/></svg>
+</section>
+
+<!-- 5 · MENU BAR + BUDGET 26–40 -->
+<section class="scene" id="s5" data-start="26" data-end="40">
+  <div class="abs cx eyebrow" id="eb5" style="top:300px" data-t="26.0" data-anim="rise">Menu bar</div>
+  <div class="abs cx h" style="top:360px;font-size:96px"><span class="l" data-t="26.1" data-out="28.35" data-sfx="soft">Every agent's spend.</span></div>
+  <div class="abs cx sub" style="top:480px" data-t="26.35" data-out="28.35" data-anim="rise">Live, right in your menu bar.</div>
+  <div class="abs cx h" style="top:360px;font-size:96px"><span class="l" data-t="28.5" data-out="30.85" data-sfx="soft">Split <span class="grad">by agent.</span></span></div>
+  <div class="abs cx sub" style="top:480px" data-t="28.75" data-out="30.85" data-anim="rise">Each one gets its own key.</div>
+  <div class="abs cx h" style="top:360px;font-size:96px"><span class="l" data-t="31.0" data-out="32.85" data-sfx="soft">Never down.</span></div>
+  <div class="abs cx sub" style="top:480px" data-t="31.25" data-out="32.85" data-anim="rise">A failed request retries on another provider.</div>
+  <div class="abs cx h" style="top:360px;font-size:96px"><span class="l" data-t="33.0" data-out="35.35" data-sfx="soft">A daily <span class="grad">budget.</span></span></div>
+  <div class="abs cx sub" style="top:480px" data-t="33.25" data-out="35.35" data-anim="rise">Set it once. Orca keeps count.</div>
+  <div class="abs cx h" style="top:360px;font-size:96px"><span class="l" data-t="35.5" data-out="37.85" data-sfx="soft">Alerts at 80% and 100%.</span></div>
+  <div class="abs cx sub" style="top:480px" data-t="35.75" data-out="37.85" data-anim="rise">Before the bill surprises you.</div>
+  <div class="abs cx h" style="top:360px;font-size:96px"><span class="l" data-t="38.0" data-sfx="soft">Or pause <span class="grad">at the limit.</span></span></div>
+  <div class="abs cx sub" style="top:480px" data-t="38.25" data-anim="rise">One checkbox.</div>
+
+  <div class="abs screen" id="screen" data-t="26.1" data-anim="window">
+    <div class="desk" id="desk">
+      <div class="wall"></div>
+      <div class="pwrap" id="pwrap">
+        <img src="assets/panel-spend.png">
+        <img src="assets/panel-alert.png" id="palert" style="opacity:0">
+        <div class="barov" id="barov" style="opacity:0"><div id="barfill"></div></div>
+      </div>
+      <div class="spot" id="spot5" style="opacity:0"></div>
+      <div class="mbar"><span style="font-weight:800">●</span><span>Finder</span><span class="m">File</span><span class="m">Edit</span><span class="m">View</span>
+        <div class="sp" id="mbsp"><img src="assets/app-icon.png"><span id="mbval">$0.00</span></div><span>9:41</span></div>
+    </div>
+    <div class="notif" id="notif" data-t="35.6" data-anim="slidein" data-out="39.7" data-sfx="notif">
+      <img src="assets/app-icon.png">
+      <div style="flex:1"><div class="app"><span>ORCAROUTER LITE</span><span>now</span></div>
+        <div class="t">81% of today's $5.00 budget used</div>
+        <div class="b">Your coding agents keep working. Open Orca to see which agent is spending.</div></div>
+    </div>
+    <div class="pause" data-t="38.1" data-anim="rise">
+      <div class="cb" id="cb"></div><div>Pause my coding agents when the budget is reached</div>
+    </div>
+  </div>
+  <div class="abs cx demo" data-t="26.6" data-anim="fade">DEMO DATA</div>
+</section>
+
+<!-- 7 · BENTO 40–45 -->
+<section class="scene" id="s7" data-start="40" data-end="45">
+  <div class="abs cx h" style="top:340px;font-size:96px"><span class="l" data-t="40.0" data-sfx="soft">And the details.</span></div>
+  <div class="bento">
+    <div class="card wide" data-t="40.2" data-anim="window">
+      <div class="k">19 coding agents</div>
+      <div class="d">Claude Code, Codex, Gemini CLI, Cursor and more.</div>
+      <div class="lrow" id="lrow"></div>
+    </div>
+    <div class="card" data-t="40.5" data-anim="window">
+      <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="#1B5FCC" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2.5l7.5 3v6c0 4.6-3.2 8.4-7.5 10-4.3-1.6-7.5-5.4-7.5-10v-6z"/><path d="M8.7 12l2.3 2.3 4.4-4.6"/></svg></div>
+      <div class="k" style="font-size:60px">No telemetry.</div>
+      <div class="d">Keys stay encrypted on your computer.</div>
+    </div>
+    <div class="card" data-t="40.8" data-anim="window">
+      <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="#1B5FCC" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2.5"/><path d="M8 20h8M12 16v4"/></svg></div>
+      <div class="k" style="font-size:60px">Local models.</div>
+      <div class="d">Ollama, LM Studio and llama.cpp.</div>
+    </div>
+    <div class="card wide dark" data-t="41.1" data-anim="window">
+      <div class="k" style="font-size:84px">Free. Open source. <span class="grad">MIT.</span></div>
+      <div class="d">macOS, Windows and Linux.</div>
+    </div>
+  </div>
+</section>
+
+<!-- 8 · CTA 45–50 -->
+<section class="scene" id="s8" data-start="45" data-end="50.1">
+  <div class="abs cx glow" id="glow2" style="top:60px"></div>
+  <img class="abs cx icon" src="assets/app-icon.png" style="top:260px;width:280px;height:280px" data-t="45.0" data-anim="icon">
+  <div class="abs cx wm" style="top:590px;font-size:84px" data-t="45.3" data-anim="rise"><span>Orca</span><b>Router</b><i>LITE</i></div>
+  <div class="abs cx h" style="top:760px;font-size:86px">
+    <span class="l" data-t="45.6" data-sfx="soft">Put a budget on</span>
+    <span class="l grad" data-t="45.85">every coding agent.</span>
+  </div>
+  <div class="abs cx btn" style="top:1030px" data-t="46.3" data-anim="window">Download free</div>
+  <div class="abs cx sub" style="top:1185px;font-size:34px" data-t="46.6" data-anim="rise">macOS · Windows · Linux</div>
+  <div class="abs cx url" style="top:1260px" data-t="46.85" data-anim="rise">continuum-ai-corp.github.io/OrcaRouter-Lite</div>
+  <div class="abs cx foot" style="top:1520px" data-t="45.4" data-anim="fade">Demo data shown. Agent names and logos are trademarks of their owners, shown only to identify each agent.</div>
+</section>
+</div>
+
+<script>
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const cl = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
+const L = (a, b, x) => a + (b - a) * x;
+const P = (t, t0, d) => cl((t - t0) / d);
+const E = {
+  expo: x => x >= 1 ? 1 : 1 - Math.pow(2, -10 * x),
+  out: x => 1 - Math.pow(1 - x, 3),
+  in: x => x * x,
+  io: x => x < .5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2,
+  soft: x => x < .5 ? 2 * x * x : 1 - Math.pow(-2 * x + 2, 2) / 2,
+};
+function kf(frames, t, ease = E.io) {
+  if (t <= frames[0][0]) return frames[0][1];
+  for (let i = 0; i < frames.length - 1; i++) {
+    const [t0, a] = frames[i], [t1, b] = frames[i + 1];
+    if (t < t1) { const x = ease(cl((t - t0) / (t1 - t0))); const o = {}; for (const k in a) o[k] = L(a[k], b[k], x); return o; }
+  }
+  return frames[frames.length - 1][1];
+}
+const SFX = [];
+
+// ---- generic element motion (Apple-ish: rise + unblur) ----
+function animEl(el, t) {
+  const t0 = +el.dataset.t, out = el.dataset.out !== undefined ? +el.dataset.out : null;
+  const anim = el.dataset.anim || "rise";
+  if (t < t0 - 1e-3 || (out !== null && t > out + .45)) { el.style.opacity = 0; el.style.visibility = "hidden"; return; }
+  el.style.visibility = "visible";
+  let o = 1, y = 0, x = 0, s = 1, b = 0;
+  if (anim === "rise") { const a = P(t, t0, .75), e = E.expo(a); o = cl(a * 1.8); y = L(46, 0, e); b = L(14, 0, e); }
+  else if (anim === "window") { const a = P(t, t0, 1.0), e = E.expo(a); o = cl(a * 2); y = L(130, 0, e); s = L(.94, 1, e); b = L(10, 0, e); }
+  else if (anim === "icon") { const a = P(t, t0, 1.1), e = E.expo(a); o = cl(a * 2); s = L(.72, 1, e); b = L(20, 0, e); }
+  else if (anim === "fade") { o = E.soft(P(t, t0, .6)); }
+  else if (anim === "slidein") { const a = P(t, t0, .7), e = E.expo(a); o = cl(a * 2.5); x = L(120, 0, e); }
+  if (out !== null && t >= out) { const a = P(t, out, .4), e = E.in(a); o *= 1 - a; y -= 26 * e; b += 10 * e; }
+  el.style.opacity = o.toFixed(4);
+  el.style.transform = `translate(${x}px, ${y}px) scale(${s})`;
+  el.style.filter = b > .15 ? `blur(${b.toFixed(2)}px)` : "none";
+}
+
+function scenes(t) {
+  for (const sc of $$(".scene")) {
+    const a = +sc.dataset.start, b = +sc.dataset.end, on = t >= a && t < b;
+    sc.style.display = on ? "block" : "none";
+    if (!on) continue;
+    const exit = P(t, b - .32, .32);
+    sc.style.opacity = (1 - E.in(exit)).toFixed(4);
+    sc.style.transform = `scale(${L(1, .975, E.in(exit))})`;
+    for (const el of sc.querySelectorAll("[data-t]")) animEl(el, t);
+  }
+}
+
+function bg(t) {
+  $("#t1").style.transform = `translate(${Math.sin(t * .2) * 160}px, ${Math.cos(t * .17) * 90}px)`;
+  $("#t2").style.transform = `translate(${Math.cos(t * .15) * 200}px, ${Math.sin(t * .13) * 120}px)`;
+  for (const g of $$(".grad")) g.style.backgroundPosition = `${(Math.sin(t * .8) * 50 + 50).toFixed(1)}% 0`;
+}
+
+// ---- 1 hook: gentle float on the tiles ----
+function s1(t) {
+  $$("#tiles .sq").forEach((el, i) => { el.style.transform = `translateY(${(Math.sin(t * 1.6 + i * .9) * 7).toFixed(2)}px)`; });
+}
+// ---- 2 reveal: breathing glow ----
+function s2(t) { const g = $("#glow"); const a = E.expo(P(t, 4, 1.2)); g.style.opacity = a * (.85 + .15 * Math.sin(t * 2)); g.style.transform = `scale(${L(.6, 1, a)})`; }
+
+// ---- 3 install: drag the icon into Applications ----
+function s3(t) {
+  const a = E.io(P(t, 8.95, 1.05));
+  const x = L(95, 600, a), y = 95 - Math.sin(a * Math.PI) * 70 + a * 10, s = L(1, .62, E.in(a));
+  const d = $("#dragicon");
+  d.style.left = x + "px"; d.style.top = y + "px"; d.style.transform = `scale(${s})`;
+  d.style.opacity = t < 9.95 ? 1 : 1 - P(t, 9.95, .12);
+  d.style.filter = `drop-shadow(0 ${L(10, 30, Math.sin(a * Math.PI))}px ${L(16, 40, Math.sin(a * Math.PI))}px rgba(15,23,42,.25))`;
+  const bounce = t >= 10.0 ? Math.sin(P(t, 10.0, .35) * Math.PI) * .07 : 0;
+  $("#folder").style.transform = `scale(${1 + bounce})`;
+  const ok = $("#okb"), oa = E.expo(P(t, 10.1, .5));
+  ok.style.opacity = oa; ok.style.transform = `scale(${L(.4, 1, oa)})`;
+}
+
+// ---- 4 setup: camera + spotlight over the real setup page ----
+const CAM4 = [
+  [14.0, { cx: 300, y0: 214, s: 1.85 }], [14.4, { cx: 300, y0: 214, s: 1.85 }],
+  [16.7, { cx: 300, y0: 300, s: 1.85 }], [16.95, { cx: 300, y0: 300, s: 1.85 }],
+  [17.75, { cx: 300, y0: 925, s: 1.85 }], [21.8, { cx: 300, y0: 940, s: 1.85 }],
+  [22.6, { cx: 300, y0: 1000, s: 1.6 }],
+];
+// spotlight rects in page css px [t, {x,y,w,h,a}]
+const SPOT4 = [
+  [14.0, { x: 64, y: 228, w: 472, h: 618, a: 0 }],
+  [17.4, { x: 64, y: 228, w: 472, h: 618, a: 0 }],
+  [17.8, { x: 63, y: 962, w: 474, h: 208, a: .72 }],
+  [19.9, { x: 63, y: 962, w: 474, h: 208, a: .72 }],
+  [21.75, { x: 63, y: 962, w: 474, h: 208, a: .72 }],
+  [22.4, { x: 404, y: 1528, w: 156, h: 49, a: .72 }],
+  [23.4, { x: 404, y: 1528, w: 156, h: 49, a: .72 }],
+  [23.6, { x: 404, y: 1528, w: 156, h: 49, a: 0 }],
+];
+const ROWS = [267, 343, 419, 487, 555, 631, 707];
+function invIO(y) { let lo = 0, hi = 1; for (let i = 0; i < 30; i++) { const m = (lo + hi) / 2; if (E.io(m) < y) lo = m; else hi = m; } return (lo + hi) / 2; }
+const SWEEP = [14.45, 2.25, 240, 720];
+const rowT = ROWS.map(y => SWEEP[0] + SWEEP[1] * invIO((y - SWEEP[2]) / (SWEEP[3] - SWEEP[2])));
+function s4(t) {
+  const c = kf(CAM4, t), x0 = c.cx - (900 / c.s) / 2;
+  $("#camlayer").style.transform = `scale(${c.s}) translate(${-x0}px, ${-c.y0}px)`;
+  const sw = $("#sweep"), sa = P(t, SWEEP[0], SWEEP[1]);
+  sw.style.top = (L(SWEEP[2], SWEEP[3], E.io(sa)) - 45) + "px";
+  sw.style.opacity = sa > 0 && sa < 1 ? 1 : 0;
+  const sp = kf(SPOT4, t, E.expo);
+  const spot = $("#spot");
+  Object.assign(spot.style, { left: sp.x + "px", top: sp.y + "px", width: sp.w + "px", height: sp.h + "px",
+    boxShadow: `0 0 0 2px rgba(45,127,249,${(sp.a * .75).toFixed(3)}), 0 0 0 4000px rgba(243,246,251,${sp.a.toFixed(3)})` });
+  const pr = $("#pillring"); pr.style.opacity = t >= 20.2 && t < 21.9 ? E.soft(P(t, 20.2, .4)) * (1 - P(t, 21.6, .3)) * (.8 + .2 * Math.sin(t * 7)) : 0;
+  let n = 0; for (const rt of rowT) if (t >= rt) n++;
+  $("#foundtxt").textContent = `${n} agent${n === 1 ? "" : "s"} found`;
+  const f = $("#found"), fo = t < 17 ? E.expo(P(t, 14.6, .6)) * (1 - P(t, 16.75, .25)) : 0;
+  f.style.opacity = fo; f.style.transform = `translateY(${L(20, 0, E.expo(P(t, 14.6, .6)))}px)`;
+  // model marquee under the window
+  const mq = $("#marquee"); mq.style.opacity = t >= 17.3 && t < 22 ? E.soft(P(t, 17.3, .6)) * (1 - P(t, 21.5, .4)) : 0;
+  $("#mq").style.transform = `translateX(${-((t - 17) * 70) % 1400}px)`;
+  // cursor → "Connect 7 agents"
+  const btn = { x: 482, y: 1552 };
+  const sx = 90 + (btn.x - x0) * c.s, sy = 640 + 56 + (btn.y - c.y0) * c.s;
+  const ca = E.io(P(t, 22.55, .65));
+  const cur = $("#cursor");
+  cur.style.opacity = t >= 22.45 && t < 23.75 ? cl((t - 22.45) * 6) * cl((23.75 - t) * 6) : 0;
+  cur.style.transform = `translate(${L(880, sx - 6, ca)}px, ${L(1760, sy - 4, ca)}px) scale(${t >= 23.15 && t < 23.3 ? .86 : 1})`;
+  // real "You're set up" view
+  // blur the form away, then bring the real "You're set up" view in
+  const fa = E.in(P(t, 23.35, .22)), cam = $("#camlayer");
+  cam.style.opacity = 1 - fa; cam.style.filter = fa > .01 ? `blur(${(fa * 10).toFixed(2)}px)` : "none";
+  const da = E.soft(P(t, 23.55, .35));
+  const dl = $("#donelayer"); dl.style.opacity = da;
+  dl.style.filter = da < .99 ? `blur(${((1 - da) * 10).toFixed(2)}px)` : "none";
+  dl.style.transform = `scale(${L(1.04, 1, E.expo(P(t, 23.55, 1.2)))})`;
+}
+
+// ---- 5 menu bar desk ----
+const CAM5 = [
+  [26.0, { cx: 500, cy: 530, s: 1 }], [28.45, { cx: 500, cy: 530, s: 1 }],
+  [29.1, { cx: 596, cy: 818, s: 1.32 }], [30.8, { cx: 596, cy: 818, s: 1.32 }],
+  [31.4, { cx: 596, cy: 560, s: 1.32 }], [32.9, { cx: 596, cy: 560, s: 1.32 }],
+  [33.5, { cx: 596, cy: 402, s: 1.32 }], [35.2, { cx: 596, cy: 402, s: 1.32 }],
+  [35.75, { cx: 500, cy: 530, s: 1 }],
+];
+const SPOT5 = [
+  [26.0, { x: 237, y: 733, w: 718, h: 170, a: 0 }], [28.7, { x: 237, y: 733, w: 718, h: 170, a: 0 }],
+  [29.1, { x: 237, y: 733, w: 718, h: 170, a: .62 }], [30.8, { x: 237, y: 733, w: 718, h: 170, a: .62 }],
+  [31.4, { x: 237, y: 488, w: 718, h: 126, a: .62 }], [32.9, { x: 237, y: 488, w: 718, h: 126, a: .62 }],
+  [33.5, { x: 237, y: 205, w: 718, h: 205, a: .62 }], [35.2, { x: 237, y: 205, w: 718, h: 205, a: .62 }],
+  [35.6, { x: 237, y: 205, w: 718, h: 205, a: 0 }],
+];
+function s5(t) {
+  const c = kf(CAM5, t, E.io);
+  $("#desk").style.transform = `translate(${500 - c.cx * c.s}px, ${530 - c.cy * c.s}px) scale(${c.s})`;
+  const sp = kf(SPOT5, t, E.expo), s = $("#spot5");
+  Object.assign(s.style, { opacity: 1, left: sp.x + "px", top: sp.y + "px", width: sp.w + "px", height: sp.h + "px", borderRadius: "14px",
+    boxShadow: `0 0 0 2px rgba(45,127,249,${(sp.a * .7).toFixed(3)}), 0 0 0 4000px rgba(236,242,250,${sp.a.toFixed(3)})` });
+  // panel drops from the menu-bar item
+  const pa = E.expo(P(t, 26.5, 1.0)), pw = $("#pwrap");
+  pw.style.opacity = cl(pa * 2); pw.style.transform = `translateY(${L(-40, 0, pa)}px) scale(${L(.97, 1, pa)})`; pw.style.transformOrigin = "80% 0";
+  $("#mbval").textContent = "$" + (4.05 * E.out(P(t, 26.6, 1.8))).toFixed(2);
+  const amber = t >= 34.1;
+  $("#mbsp").style.background = amber ? "#FFF1D6" : "rgba(255,255,255,.85)";
+  $("#mbsp").style.color = amber ? "#8a5a07" : "#0A0F1C";
+  $("#palert").style.opacity = E.soft(P(t, 33.9, .35));
+  const bo = $("#barov"), fill = $("#barfill");
+  if (t >= 33.85 && t < 35.3) {
+    bo.style.opacity = 1; const p = E.io(P(t, 34.0, 1.1));
+    fill.style.width = L(20, 81.4, p) + "%"; fill.style.background = p < .55 ? "#2D7FF9" : "#F59E0B";
+  } else bo.style.opacity = 0;
+  const cb = $("#cb"), ca = E.expo(P(t, 38.7, .4));
+  if (t >= 38.7) { cb.style.background = "#1B5FCC"; cb.style.borderColor = "#1B5FCC"; cb.innerHTML = `<svg width="38" height="38" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" style="transform:scale(${L(.4, 1, ca)})"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>`; }
+  else { cb.style.background = "#fff"; cb.style.borderColor = "#C2CCDA"; cb.innerHTML = ""; }
+}
+
+// ---- 7 bento: drifting logo row ----
+const ALL19 = ["claude-code", "codex", "gemini-cli", "opencode", "cline", "command-code", "hermes", "pi", "omp", "kilo", "openclaw", "kimi-code", "goose", "cursor", "aider", "zed", "openhands", "deepseek-harness", "zcode"];
+function s7(t) { $("#lrow").style.transform = `translateX(${-(t - 40) * 46}px)`; }
+function s8(t) { const g = $("#glow2"); const a = E.expo(P(t, 45, 1.2)); g.style.opacity = a * (.85 + .15 * Math.sin(t * 2)); g.style.transform = `scale(${L(.6, 1, a)})`; }
+
+function build() {
+  $("#lrow").innerHTML = ALL19.map(a => `<div class="sq"><img src="assets/agents/${a}.svg"></div>`).join("");
+  const models = "Claude · GPT · Gemini · DeepSeek · Qwen · Kimi · Grok · GLM · MiniMax · ";
+  $("#mq").textContent = models.repeat(4);
+  for (const rt of rowT) SFX.push({ t: rt, type: "blip" });
+  SFX.push({ t: 10.0, type: "drop" }, { t: 10.1, type: "chime_s" });
+  SFX.push({ t: 23.15, type: "click" }, { t: 23.5, type: "chime" }, { t: 38.7, type: "click" });
+  for (const w of [8.0, 14.0, 26.0, 40.0, 45.0]) SFX.push({ t: w - .35, type: "air" });
+  SFX.push({ t: 4.0, type: "swell" }, { t: 45.0, type: "swell" });
+}
+window.collectCues = () => [...SFX, ...$$("[data-sfx]").map(el => ({ t: +el.dataset.t, type: el.dataset.sfx }))].sort((a, b) => a.t - b.t);
+window.render = (t) => {
+  bg(t); scenes(t);
+  if (t < 4) s1(t); else if (t < 8) s2(t); else if (t < 14) s3(t); else if (t < 26) s4(t); else if (t < 40) s5(t); else if (t < 45) s7(t); else s8(t);
+};
+build();
+window.ready = Promise.all($$("img").map(i => i.decode().catch(() => {}))).then(() => document.fonts.ready);
+</script>
+</body></html>
