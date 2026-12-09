@@ -270,8 +270,13 @@ def _translate_content(content: dict, ids: _CallIdAllocator) -> list[dict]:
             continue
         if "text" in part:
             text = require_text(part["text"], field="parts[].text")
-            texts.append(text)
-            parts_out.append({"type": "text", "text": text})
+            # An empty text part carries nothing. Keeping it would emit
+            # {"role": "user", "content": ""}, which upstreams reject as a
+            # BadRequest reported back as a retryable 5xx — the sibling
+            # Anthropic translator drops empty text for the same reason.
+            if text:
+                texts.append(text)
+                parts_out.append({"type": "text", "text": text})
         elif "inlineData" in part or "inline_data" in part:
             if is_model:
                 # An OpenAI assistant message carries text and tool calls,

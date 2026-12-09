@@ -365,6 +365,16 @@ def test_function_call_history_gets_synthetic_ids_paired_with_responses():
     assert json.loads(tool_msgs[0]["content"]) == {"temp": 72}
 
 
+def test_empty_user_text_part_is_rejected_not_sent_as_empty_content():
+    """A user turn of one empty text part must not become
+    {"role": "user", "content": ""}: upstreams reject empty user content and
+    the engine would report a retryable 5xx for a request that can never
+    succeed. The Anthropic sibling rejects the equivalent input as 400."""
+    with pytest.raises(HTTPException) as exc:
+        _translate({"contents": [{"role": "user", "parts": [{"text": ""}]}]})
+    assert exc.value.status_code == 400
+
+
 def test_file_data_and_cached_content_rejected():
     with pytest.raises(HTTPException):
         _translate({"contents": [{
