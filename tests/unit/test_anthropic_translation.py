@@ -502,3 +502,16 @@ def test_empty_assistant_content_is_still_preserved():
         {"role": "assistant", "content": ""},
     ]))
     assert out["messages"][-1] == {"role": "assistant", "content": ""}
+
+
+def test_flatten_openai_content_tolerates_a_null_text_part():
+    """OpenAI's multi-part content permits `{"type": "text", "text": null}`.
+    Joining it verbatim raises TypeError, which the route's blanket handler
+    turns into a 500 for a response the upstream actually returned."""
+    from app.protocols.anthropic import flatten_openai_content
+
+    assert flatten_openai_content([
+        {"type": "text", "text": "hello "},
+        {"type": "text", "text": None},
+        {"type": "text", "text": "world"},
+    ]) == "hello world"
