@@ -110,20 +110,35 @@ def _strip_prefix(litellm_id: str) -> str:
     return litellm_id.split("/", 1)[1] if "/" in litellm_id else litellm_id
 
 
-def _catalog_entry(raw_id: str, meta: dict, provider_id: str, prefix: str) -> CatalogModel | None:
+def _catalog_entry(
+    raw_id: str,
+    meta: dict,
+    provider_id: str,
+    prefix: str,
+    *,
+    resold_ids: set[str] | None = None,
+) -> CatalogModel | None:
     """One litellm `model_cost` row as a CatalogModel, or None to skip it.
 
     Skips non-chat modes and models the upstream provider has already retired
     per LiteLLM's metadata. Models LiteLLM hasn't marked yet but the provider
     has killed are caught at runtime by the Router's cooldown after a 404.
+
+    `resold_ids` is the set of ids some reseller still serves. When a vendor's
+    own entry for such an id carries a past `deprecation_date`, it is kept
+    rather than dropped: the model is still reachable through the reseller, so
+    dropping the vendor entry would hand the id (and its pricing) to the
+    reseller — the exact ownership inversion `_RESELLER_BY_LITELLM_KEY` exists
+    to prevent.
     """
-    if not _is_chat_model(meta) and _strip_prefix(raw_id) not in _FORCE_INCLUDE:
+    bare = _strip_prefix(raw_id)
+    if not _is_chat_model(meta) and bare not in _FORCE_INCLUDE:
         return None
-    if _is_obviously_dead(meta):
+    if _is_obviously_dead(meta) and not (resold_ids and bare in resold_ids):
         return None
     dep_raw = meta.get("deprecation_date")
     return CatalogModel(
-        id=_strip_prefix(raw_id),
+        id=bare,
         provider=provider_id,
         litellm_prefix=prefix,
         supports_tools=bool(
@@ -147,42 +162,66 @@ def _build_catalog_from_litellm() -> list[CatalogModel]:
     except Exception:
         return _STATIC_FALLBACK[:]
 
-    out: list[CatalogModel] = []
-    seen: set[str] = set()
     model_cost = getattr(litellm, "model_cost", {}) or {}
 
+    # Ids a reseller still serves (chat-capable entries under a reseller
+    # provider). Used to keep a vendor entry that LiteLLM marks dead when the
+    # model is still reachable through a reseller — see `_catalog_entry`.
+    resold_ids: set[str] = set()
     for raw_id, meta in model_cost.items():
+        if not isinstance(meta, dict):
+            continue
+        if _RESELLER_BY_LITELLM_KEY.get(meta.get("litellm_provider", "")) is None:
+            continue
+        bare = _strip_prefix(raw_id)
+        if _is_chat_model(meta) or bare in _FORCE_INCLUDE:
+            resold_ids.add(bare)
+
+    # Vendor entries first. When several vendor providers list the same bare
+    # id, the model's own maker wins: prefer the native listing whose raw id is
+    # not provider-prefixed (litellm lists the maker's own copy unprefixed,
+    # hosts use "<host>/<model>"). Ties keep model_cost order. Without this,
+    # whichever host happens to be first in litellm's dict (e.g. fireworks_ai
+    # for deepseek-v4-flash) owns an id another provider made.
+    vendor_best: dict[str, tuple[tuple[int, int], CatalogModel]] = {}
+    for idx, (raw_id, meta) in enumerate(model_cost.items()):
         if not isinstance(meta, dict):
             continue
         mapped = _PROVIDER_BY_LITELLM_KEY.get(meta.get("litellm_provider", ""))
         if mapped is None:
             continue
-        entry = _catalog_entry(raw_id, meta, *mapped)
-        # Some entries duplicate (e.g. "openai/gpt-4o" and "gpt-4o"); first wins.
-        if entry is None or entry.id in seen:
+        entry = _catalog_entry(raw_id, meta, *mapped, resold_ids=resold_ids)
+        if entry is None:
             continue
-        seen.add(entry.id)
-        out.append(entry)
+        rank = (0 if raw_id == entry.id else 1, idx)
+        best = vendor_best.get(entry.id)
+        if best is None or rank < best[0]:
+            vendor_best[entry.id] = (rank, entry)
+
+    out: list[CatalogModel] = [entry for _rank, entry in vendor_best.values()]
+    seen: set[str] = set(vendor_best)
 
     # Resellers second: a model they share with its original vendor keeps
     # that vendor in CATALOG, and the reseller's key still deploys it.
+    # Iterate `_RESELLER_BY_LITELLM_KEY` in its declared order, NOT
+    # `model_cost`'s dict order: an aggregator that happens to appear earlier
+    # in litellm's metadata (DashScope before Z.ai, OpenRouter before
+    # everyone) must not claim an id a higher-priority reseller makes.
     _RESOLD.clear()
     resold_seen: set[tuple[str, str]] = set()
-    for raw_id, meta in model_cost.items():
-        if not isinstance(meta, dict):
-            continue
-        mapped = _RESELLER_BY_LITELLM_KEY.get(meta.get("litellm_provider", ""))
-        if mapped is None:
-            continue
-        entry = _catalog_entry(raw_id, meta, *mapped)
-        if entry is None or (entry.id, entry.provider) in resold_seen:
-            continue
-        resold_seen.add((entry.id, entry.provider))
-        if entry.id in seen:
-            _RESOLD.append(entry)
-            continue
-        seen.add(entry.id)
-        out.append(entry)
+    for litellm_key, mapped in _RESELLER_BY_LITELLM_KEY.items():
+        for raw_id, meta in model_cost.items():
+            if not isinstance(meta, dict) or meta.get("litellm_provider") != litellm_key:
+                continue
+            entry = _catalog_entry(raw_id, meta, *mapped)
+            if entry is None or (entry.id, entry.provider) in resold_seen:
+                continue
+            resold_seen.add((entry.id, entry.provider))
+            if entry.id in seen:
+                _RESOLD.append(entry)
+                continue
+            seen.add(entry.id)
+            out.append(entry)
 
     # Make sure a few flagship aliases are always present even if the litellm
     # version pins a different canonical ID. This keeps demos / examples stable
