@@ -593,6 +593,31 @@ async def stream_chunks(frames: AsyncIterable[dict]) -> AsyncGenerator[dict, Non
     def _base(extra: dict) -> dict:
         return {"modelVersion": model, "responseId": resp_id, **extra}
 
+    def _slot_chunk(slots: list[tuple[int, dict]]) -> dict:
+        """One chunk carrying a `functionCall` part per (index, slot)."""
+        return _base({
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        {"functionCall": {
+                            "name": slot["name"],
+                            "args": _parse_json_object(slot["args"]),
+                        }}
+                        for _, slot in slots
+                    ],
+                },
+                "index": 0,
+            }],
+        })
+
+    def _flush_index(idx: int) -> dict:
+        """Emit one buffered call immediately (a provider reused its index).
+        Records the name like the mid-stream flush, for any later fragment."""
+        slot = tool_buf.pop(idx)
+        flushed_names[idx] = slot["name"]
+        return _slot_chunk([(idx, slot)])
+
     def _function_call_chunk(*, only_complete: bool = False) -> dict | None:
         """Buffered calls as complete functionCall parts, in index order,
         removed from the buffer. `only_complete` (the mid-stream flush)
@@ -610,21 +635,7 @@ async def stream_chunks(frames: AsyncIterable[dict]) -> AsyncGenerator[dict, Non
             del tool_buf[idx]
             if only_complete:
                 flushed_names[idx] = slot["name"]
-        return _base({
-            "candidates": [{
-                "content": {
-                    "role": "model",
-                    "parts": [
-                        {"functionCall": {
-                            "name": slot["name"],
-                            "args": _parse_json_object(slot["args"]),
-                        }}
-                        for _, slot in ready
-                    ],
-                },
-                "index": 0,
-            }],
-        })
+        return _slot_chunk(ready)
 
     try:
         async for frame in frames:
@@ -681,7 +692,24 @@ async def stream_chunks(frames: AsyncIterable[dict]) -> AsyncGenerator[dict, Non
 
             for tcd in delta.get("tool_calls") or []:
                 idx = tcd.get("index", 0)
-                if idx not in tool_buf and idx in flushed_names:
+                tcd_id = tcd.get("id")
+                slot = tool_buf.get(idx)
+                reused = False
+                if (
+                    slot is not None
+                    and tcd_id
+                    and slot["id"]
+                    and tcd_id != slot["id"]
+                    and _args_complete(slot["args"])
+                ):
+                    # Some providers restart `tool_calls[].index` at 0 for every
+                    # call. A new id on an index whose arguments are already
+                    # whole is a NEW call, not more of the old one: emit the old
+                    # part before buffering this one.
+                    yield _flush_index(idx)
+                    reused = True
+                    slot = None
+                if not reused and idx not in tool_buf and idx in flushed_names:
                     # More fragments for a call already emitted as a
                     # complete part (its arguments parsed at that point and
                     # text followed). The part cannot be amended, so carry
@@ -691,8 +719,10 @@ async def stream_chunks(frames: AsyncIterable[dict]) -> AsyncGenerator[dict, Non
                         index=idx, name=flushed_names[idx],
                     )
                 slot = tool_buf.setdefault(
-                    idx, {"name": flushed_names.get(idx, ""), "args": ""}
+                    idx, {"id": "", "name": flushed_names.get(idx, ""), "args": ""}
                 )
+                if tcd_id:
+                    slot["id"] = tcd_id
                 fn = tcd.get("function") or {}
                 if fn.get("name"):
                     slot["name"] = fn["name"]

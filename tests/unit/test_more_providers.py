@@ -42,6 +42,17 @@ def test_resellers_never_take_a_model_away_from_its_vendor():
     assert "deepseek-v4-flash" in {m.id for m in models_for_provider("qwen")}
 
 
+def test_reseller_precedence_follows_declared_order():
+    # DashScope (qwen) appears before Z.ai (zai) in litellm.model_cost, but
+    # _RESELLER_BY_LITELLM_KEY declares zai first because Z.ai is the model's
+    # maker and DashScope merely resells it. The declared order must decide
+    # ownership, not litellm's dict layout.
+    assert CATALOG_BY_ID["glm-5.1"].provider == "zai"
+    assert "glm-5.1" in {m.id for m in models_for_provider("zai")}
+    # ...but a DashScope key still deploys it.
+    assert "glm-5.1" in {m.id for m in models_for_provider("qwen")}
+
+
 def test_hosted_prices_survive_an_unpriced_litellm_entry():
     # litellm lists dashscope/qwen3-max without a price; the hosted catalog
     # knows it, and auto needs a price to rank it.

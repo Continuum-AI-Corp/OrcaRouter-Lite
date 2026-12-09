@@ -90,6 +90,37 @@ async def test_tool_call_fragments_buffer_into_single_complete_part():
     assert chunks[-1]["candidates"][0]["finishReason"] == "STOP"
 
 
+async def test_reused_tool_call_index_starts_a_new_part():
+    """Some providers restart `tool_calls[].index` at 0 for every call. A new
+    id on an index whose arguments are already whole is a NEW call: both must
+    reach the client, each as its own functionCall part."""
+    def _call(cid: str, name: str, args: str) -> dict:
+        return {
+            "id": "chatcmpl-1", "model": "gemini-1.5-flash",
+            "choices": [{"index": 0, "delta": {"tool_calls": [{
+                "index": 0, "id": cid,
+                "function": {"name": name, "arguments": args},
+            }]}, "finish_reason": None}],
+        }
+
+    chunks = await _collect([
+        _call("call_a", "f", '{"x": 1}'),
+        _call("call_b", "g", '{"y": 2}'),
+        {
+            "id": "chatcmpl-1", "model": "gemini-1.5-flash",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+        },
+        _USAGE_CHUNK,
+    ])
+    calls = [
+        p["functionCall"]
+        for c in chunks
+        for p in c.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+        if "functionCall" in p
+    ]
+    assert calls == [{"name": "f", "args": {"x": 1}}, {"name": "g", "args": {"y": 2}}]
+
+
 async def test_length_finish_maps_to_max_tokens():
     finish = {
         "id": "chatcmpl-1", "model": "gemini-1.5-flash",
