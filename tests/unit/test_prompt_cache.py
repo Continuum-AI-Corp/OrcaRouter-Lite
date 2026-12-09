@@ -82,6 +82,9 @@ def test_cache_key_differs_on_model():
     ("presence_penalty", 1.5),
     ("frequency_penalty", 1.5),
     ("logit_bias", {15339: -100.0, 31763: -100.0}),
+    # Changes whether the model may emit several tool calls in one turn, so
+    # it shapes the output even at temperature 0.
+    ("parallel_tool_calls", False),
 ])
 def test_cache_key_differs_on_every_output_shaping_parameter(field, other):
     """Regression: the key covered only model/messages/temperature/tools/
