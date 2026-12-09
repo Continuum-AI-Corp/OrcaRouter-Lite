@@ -852,6 +852,7 @@ async def execute_chat(
             presence_penalty=completion_kwargs.get("presence_penalty"),
             frequency_penalty=completion_kwargs.get("frequency_penalty"),
             logit_bias=completion_kwargs.get("logit_bias"),
+            parallel_tool_calls=completion_kwargs.get("parallel_tool_calls"),
         )
         cached = await prompt_cache.get_backend().get(cache_lookup_key)
         if cached is not None:

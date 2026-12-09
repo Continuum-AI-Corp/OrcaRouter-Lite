@@ -42,6 +42,7 @@ def cache_key(
     presence_penalty: float | None = None,
     frequency_penalty: float | None = None,
     logit_bias: dict[int, float] | None = None,
+    parallel_tool_calls: bool | None = None,
 ) -> str:
     """Deterministic SHA-256 key over every input that shapes the output.
 
@@ -93,6 +94,7 @@ def cache_key(
         "presence_penalty": presence_penalty,
         "frequency_penalty": frequency_penalty,
         "logit_bias": logit_bias,
+        "parallel_tool_calls": parallel_tool_calls,
     }
     blob = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(blob).hexdigest()
