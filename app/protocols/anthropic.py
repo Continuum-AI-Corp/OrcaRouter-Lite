@@ -565,6 +565,34 @@ async def stream_events(
     def _block_stop() -> str:
         return _ev("content_block_stop", {"type": "content_block_stop", "index": block_index})
 
+    def _emit_slot(idx: int, slot: dict, *, mid_stream: bool) -> list[str]:
+        """One buffered call as a complete tool_use block, removed from the
+        buffer. `mid_stream` also records the name so later fragments for the
+        same index (a provider that reuses it) can still carry it over."""
+        nonlocal block_index
+        del tool_buf[idx]
+        if mid_stream:
+            flushed_names[idx] = slot["name"]
+        block_index += 1
+        out = [_ev("content_block_start", {
+            "type": "content_block_start",
+            "index": block_index,
+            "content_block": {
+                "type": "tool_use",
+                "id": slot["id"] or f"toolu_{uuid.uuid4().hex[:24]}",
+                "name": slot["name"],
+                "input": {},
+            },
+        })]
+        if slot["args"]:
+            out.append(_ev("content_block_delta", {
+                "type": "content_block_delta",
+                "index": block_index,
+                "delta": {"type": "input_json_delta", "partial_json": slot["args"]},
+            }))
+        out.append(_block_stop())
+        return out
+
     def _tool_block_events(*, only_complete: bool = False) -> list[str]:
         """Buffered tool calls as complete tool_use blocks (start → one
         input_json_delta → stop), in index order, removed from the buffer.
@@ -573,32 +601,11 @@ async def stream_events(
         arguments are not yet whole JSON: a text delta landing BETWEEN two
         argument fragments of one call must not split that call across two
         blocks — it stays buffered to end-of-stream instead."""
-        nonlocal block_index
         out: list[str] = []
         for idx, slot in sorted(tool_buf.items()):
             if only_complete and not _args_complete(slot["args"]):
                 continue
-            del tool_buf[idx]
-            if only_complete:
-                flushed_names[idx] = slot["name"]
-            block_index += 1
-            out.append(_ev("content_block_start", {
-                "type": "content_block_start",
-                "index": block_index,
-                "content_block": {
-                    "type": "tool_use",
-                    "id": slot["id"] or f"toolu_{uuid.uuid4().hex[:24]}",
-                    "name": slot["name"],
-                    "input": {},
-                },
-            }))
-            if slot["args"]:
-                out.append(_ev("content_block_delta", {
-                    "type": "content_block_delta",
-                    "index": block_index,
-                    "delta": {"type": "input_json_delta", "partial_json": slot["args"]},
-                }))
-            out.append(_block_stop())
+            out += _emit_slot(idx, slot, mid_stream=only_complete)
         return out
 
     try:
@@ -666,7 +673,25 @@ async def stream_events(
                 text_open = False
             for tcd in tool_deltas:
                 idx = tcd.get("index", 0)
-                if idx not in tool_buf and idx in flushed_names:
+                tcd_id = tcd.get("id")
+                slot = tool_buf.get(idx)
+                reused = False
+                if (
+                    slot is not None
+                    and tcd_id
+                    and slot["id"]
+                    and tcd_id != slot["id"]
+                    and _args_complete(slot["args"])
+                ):
+                    # Some providers restart `tool_calls[].index` at 0 for every
+                    # call. A new id on an index whose arguments are already
+                    # whole is a NEW call, not more of the old one: flush the
+                    # old block before buffering this one.
+                    for ev in _emit_slot(idx, slot, mid_stream=True):
+                        yield ev
+                    reused = True
+                    slot = None
+                if not reused and idx not in tool_buf and idx in flushed_names:
                     # More fragments for a call we already flushed (its
                     # arguments happened to parse at that point and text
                     # followed). We cannot reopen a closed block, so the
@@ -679,8 +704,8 @@ async def stream_events(
                 slot = tool_buf.setdefault(
                     idx, {"id": "", "name": flushed_names.get(idx, ""), "args": ""}
                 )
-                if tcd.get("id"):
-                    slot["id"] = tcd["id"]
+                if tcd_id:
+                    slot["id"] = tcd_id
                 fn = tcd.get("function") or {}
                 if fn.get("name"):
                     slot["name"] = fn["name"]

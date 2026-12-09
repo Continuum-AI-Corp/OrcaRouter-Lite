@@ -228,6 +228,38 @@ async def test_interleaved_tool_call_fragments_stay_in_their_own_blocks():
     assert events[-2][1]["delta"]["stop_reason"] == "tool_use"
 
 
+async def test_reused_tool_call_index_starts_a_new_block():
+    """Some providers restart `tool_calls[].index` at 0 for every call. A new
+    id on an index whose arguments are already whole is a NEW call: the old
+    buffered call must be flushed (not overwritten), so both reach the
+    client with their own id, name and arguments."""
+    frames = [
+        _tool_fragment(0, '{"x": 1}', call_id="call_a", name="f"),
+        _tool_fragment(0, '{"y": 2}', call_id="call_b", name="g"),
+        {
+            "id": "chatcmpl-1", "model": "gpt-4o-mini",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+        },
+        _USAGE_CHUNK,
+    ]
+    events = await _collect(frames)
+    starts = [d for n, d in events if n == "content_block_start"]
+    assert [(s["content_block"]["id"], s["content_block"]["name"]) for s in starts] == [
+        ("call_a", "f"), ("call_b", "g"),
+    ]
+    a_idx, b_idx = starts[0]["index"], starts[1]["index"]
+    deltas = [d for n, d in events if n == "content_block_delta"]
+    assert {d["index"]: json.loads(d["delta"]["partial_json"]) for d in deltas} == {
+        a_idx: {"x": 1}, b_idx: {"y": 2},
+    }
+    # Sequential and in order: the first call is closed before the second opens.
+    block_events = [(n, d["index"]) for n, d in events if n.startswith("content_block_")]
+    assert block_events == [
+        ("content_block_start", a_idx), ("content_block_delta", a_idx), ("content_block_stop", a_idx),
+        ("content_block_start", b_idx), ("content_block_delta", b_idx), ("content_block_stop", b_idx),
+    ]
+
+
 async def test_text_then_tool_call_uses_two_block_indexes():
     frames = [
         _text_chunk("thinking..."),
