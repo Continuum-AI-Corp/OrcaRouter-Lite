@@ -18,3 +18,7 @@ class RoutingConfig(Base, UUIDMixin, TimestampMixin, SoftDeleteMixin):
     reliability_weight: Mapped[float] = mapped_column(Numeric(3, 2), server_default="0.25")
     fallback_enabled: Mapped[bool] = mapped_column(Boolean, server_default="true")
     preferred_models: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
+    # Free-form JSON blob for optional features (context compression, budget,
+    # per-model overrides, etc.). Kept as a single column so new keys never
+    # require a DDL change — just a schema-less dict read at runtime.
+    extra_settings: Mapped[dict | None] = mapped_column(JSON, nullable=True)

@@ -187,6 +187,48 @@ class Settings(BaseSettings):
     router_num_retries_default: int = 2
     router_num_retries_auto: int = 0
 
+    # ── Context compression (default off — opt-in) ─────────────────────
+    # Global switch for prompt compression on /v1/chat/completions.
+    # When disabled, requests pass through unchanged regardless of size.
+    context_compression_enabled: bool = False
+    # Auto-trigger threshold: trigger compression when prompt exceeds this
+    # percentage of the model's usable context window (context_window -
+    # reserve_headroom). Default 85% matches OmniRoute's autoTriggerTokens
+    # heuristic. Set to 100 to disable auto-trigger and rely only on the
+    # hard budget gate.
+    context_compression_auto_trigger_threshold_pct: float = 85.0
+    # Tokens always reserved as headroom below the model's context window.
+    # Compression triggers at (window - headroom) * threshold_pct.
+    context_compression_reserve_headroom_tokens: int = 1024
+    # Per-stage toggles — all default on when compression is enabled.
+    context_compression_stage_session_dedup: bool = True
+    context_compression_stage_tool_output_compress: bool = True
+    context_compression_stage_turn_condense: bool = True
+    # Turn condensation preserves these.
+    context_compression_preserve_system_prompt: bool = True
+    context_compression_preserve_last_n_turns: int = 4
+    # Tool output compression thresholds.
+    context_compression_tool_output_max_chars: int = 2000
+    context_compression_tool_output_min_chars: int = 50
+    # Session deduplication parameters.
+    context_compression_dedup_window_size: int = 10
+    context_compression_dedup_min_repeats: int = 3
+
+    # ── Hard context budget (default off) ─────────────────────────────
+    # When enabled, requests exceeding the cap are either rejected or
+    # compressed down to the cap. This is the knob for operators with a
+    # fixed provider context limit (e.g. 256K).
+    context_budget_enabled: bool = False
+    context_budget_mode: str = "off"  # "off", "reject", "compress"
+    context_budget_cap_tokens: int = 0  # 0 means no cap
+    context_budget_action: str = "reject"  # "reject" or "compress"
+    # Per-model context window overrides. A JSON object mapping a model id
+    # (or its catalog spelling) to an integer context window in tokens, used
+    # when the catalog's advertised window doesn't match the deployment
+    # (e.g. a provider serving a 256K-capped variant). Empty by default.
+    # Example: ORCA_CONTEXT_WINDOW_OVERRIDES='{"gpt-4o": 128000}'
+    context_window_overrides: dict[str, int] = Field(default_factory=dict)
+
     @model_validator(mode="after")
     def _desktop_ignores_env_orcarouter_key(self) -> Settings:
         # The desktop app connects OrcaRouter through Setup (stored, shown in

@@ -20,6 +20,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import desktop_routing, prompt_cache, route_notes, router_cache
+from app import context_compression
 from app.agent_model_fallback import backup_models as agent_backup_models
 from app.agent_model_fallback import fallback_preferences, is_agent_key
 from app.auto_routing import (
@@ -644,7 +645,16 @@ async def execute_chat(
     if was_auto:
         body_dict = body.model_dump(exclude_none=True)
         needs = required_capabilities(body_dict)
-        prompt_tokens = estimate_prompt_tokens(body_dict) if desktop else 0
+        # Estimate prompt size whenever something needs it: the desktop app's
+        # context-window filter, or context compression / budget (admission-
+        # style overflow routing prefers a large-window arm over failing
+        # small ones).
+        _compression_on = (
+            get_settings().context_compression_enabled
+            or get_settings().context_budget_enabled
+            or get_settings().context_budget_mode != "off"
+        )
+        prompt_tokens = estimate_prompt_tokens(body_dict) if (desktop or _compression_on) else 0
         deployable = desktop_routing.auto_deployable(ctx)
         if not deployable:
             raise HTTPException(
@@ -780,6 +790,68 @@ async def execute_chat(
 
         resolved_model = candidates[0]
         body.model = candidates[0]  # mutate for downstream completion call
+
+    # ── Context compression + budget enforcement (default off) ────────
+    # Applies to both blocking and streaming paths, after model resolution
+    # so the model's context window is known. The original request body is
+    # never mutated: compression works on a copy in context_compression.
+    compression_settings = context_compression.settings_from_config(get_settings())
+    budget_settings = context_compression.budget_from_config(get_settings())
+    compression_metrics = context_compression.CompressionMetrics()
+    if compression_settings.enabled or budget_settings.enabled:
+        context_limits = desktop_routing.context_limits(ctx)
+        model_window = context_limits.get(body.model, 0)
+        prompt_tokens = estimate_prompt_tokens(body.model_dump(exclude_none=True))
+        compression_metrics.tokens_before = prompt_tokens
+
+        # 1. Hard context budget (default off). A request over the cap is
+        #    either rejected with a 422 (action="reject") or compressed.
+        # 2. Auto trigger: compress when the prompt exceeds (usable window
+        #    - headroom) * threshold_pct.
+        budget_wants = False
+        if budget_settings.enabled and budget_settings.cap_tokens > 0 and prompt_tokens > budget_settings.cap_tokens:
+            if budget_settings.action == "reject":
+                await _refuse(
+                    422, "context_budget_exceeded",
+                    f"Prompt exceeds the hard context budget: {prompt_tokens} tokens "
+                    f"(cap {budget_settings.cap_tokens}). Reduce the request size "
+                    "or raise context_budget_cap_tokens.",
+                    None,
+                )
+            budget_wants = True
+            compression_settings.enabled = True
+            compression_metrics.budget_exceeded = True
+            compression_metrics.budget_action = "compress"
+
+        auto_wants = (
+            compression_settings.enabled
+            and compression_settings.auto_trigger_enabled
+            and model_window > 0
+            and context_compression.should_compress(
+                prompt_tokens=prompt_tokens,
+                model_context_window=model_window,
+                settings=compression_settings,
+            )
+        )
+        if compression_settings.enabled and (auto_wants or budget_wants):
+            compressed_messages = context_compression.compress_messages(
+                [m.model_dump(exclude_none=True) for m in body.messages],
+                compression_settings,
+                compression_metrics,
+            )
+            from app.schemas import ChatMessage
+
+            body = body.model_copy(update={"messages": [ChatMessage(**m) for m in compressed_messages]})
+            compression_metrics.triggered = True
+            logger.info(
+                "context_compression_applied",
+                requested_model=body.model,
+                tokens_before=compression_metrics.tokens_before,
+                tokens_after=compression_metrics.tokens_after,
+                techniques=compression_metrics.techniques_applied,
+                savings_pct=compression_metrics.savings_pct,
+                budget_exceeded=compression_metrics.budget_exceeded,
+            )
 
     started_perf = time.perf_counter()
     completion_kwargs = body.model_dump(exclude_none=True)

@@ -163,3 +163,22 @@ async def ensure_route_note_column(engine) -> None:
         }
         if "route_note" not in cols:
             await _apply_ddl(conn, "ALTER TABLE requests_log ADD COLUMN route_note VARCHAR(32)")
+
+
+async def ensure_extra_settings_column(engine) -> None:
+    """Add the nullable `routing_config.extra_settings` JSON column.
+
+    Allows optional feature settings (context compression, budget, per-model
+    overrides) without requiring a DDL change for each new key. Safe to run
+    on every boot — idempotent via IF NOT EXISTS.
+    """
+    async with engine.begin() as conn:
+        cols = {
+            c["name"]
+            for c in await conn.run_sync(lambda sync: inspect(sync).get_columns("routing_config"))
+        }
+        if "extra_settings" not in cols:
+            await _apply_ddl(
+                conn,
+                "ALTER TABLE routing_config ADD COLUMN extra_settings JSON",
+            )

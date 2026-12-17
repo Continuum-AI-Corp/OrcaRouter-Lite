@@ -21,6 +21,7 @@ import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 
+from app.config import get_settings
 from packages.desktop import hosted_state, local_models
 from packages.desktop.prefs import DEFAULTS, DesktopPrefs
 from packages.litellm_adapter.catalog import CATALOG, CatalogModel
@@ -133,13 +134,18 @@ def context_limits(ctx: RoutingContext) -> dict[str, int]:
     """Usable context per model, for models whose limit routing must respect:
     the free hosted models and the models on this computer."""
     if not ctx.desktop:
-        return {}
+        # Server deployments still honour explicit per-model overrides from
+        # settings (the owner's 256K cap knob): an empty dict otherwise means
+        # "no limit routing must respect".
+        return dict(get_settings().context_window_overrides)
     limits = {name: FREE_HOSTED_CONTEXT_TOKENS for name in ctx.deployable if is_free_hosted(name)}
     for m in local_catalog_models(ctx):
         known = local_models.describe(m.id)
         limits[m.id] = local_models.usable_context(known) if known else int(
             local_models.FIT_SHARE * local_models.DEFAULT_LOCAL_CONTEXT
         )
+    # Explicit overrides win over both catalog and local discovery.
+    limits.update(get_settings().context_window_overrides)
     return limits
 
 
