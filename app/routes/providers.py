@@ -117,6 +117,7 @@ _KNOWN_KEY_PREFIXES: dict[str, tuple[str, ...]] = {
     "moonshot": ("sk-",),
     "qwen": ("sk-",),
     "openrouter": ("sk-or-",),
+    "iteracompute": ("sk-",),
 }
 
 _PROVIDER_DISPLAY = {
@@ -131,6 +132,7 @@ _PROVIDER_DISPLAY = {
     "moonshot": "Moonshot",
     "qwen": "DashScope",
     "openrouter": "OpenRouter",
+    "iteracompute": "IteraCompute",
 }
 
 

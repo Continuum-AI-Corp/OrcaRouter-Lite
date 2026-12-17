@@ -310,6 +310,7 @@ pub fn provider_name(id: &str) -> String {
         "minimax" => "MiniMax",
         "zai" => "Z.ai",
         "openrouter" => "OpenRouter",
+        "iteracompute" => "IteraCompute",
         "orcarouter" => "OrcaRouter",
         _ => "",
     };

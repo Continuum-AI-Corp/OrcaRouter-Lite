@@ -33,6 +33,8 @@ CHECKS: dict[str, tuple[str, str, str, str | None]] = {
     "orcarouter": ("OrcaRouter", "https://api.orcarouter.ai/v1", "bearer", "ORCAROUTER_BASE_URL"),
 }
 # MiniMax has no key check: it offers no model list to ask.
+# IteraCompute's /v1/models endpoint is public (accepts requests without a
+# valid key), so it is also saved unchecked rather than misreporting keys.
 
 # Where to ask, when it isn't the model list. OpenRouter's model list is
 # public, so it would accept any key; its key endpoint doesn't.

@@ -73,13 +73,17 @@ def build_deployments(
         api_key = db_provider_keys.get(provider) or env_keys.get(provider)
         if not api_key:
             continue
+        api_base = settings.iteracompute_base_url if provider == "iteracompute" else None
+        custom_llm_provider = "openai" if provider == "iteracompute" else None
         for model in models:
             deployments.append(
                 ProviderDeployment(
                     model_name=model.id,
                     litellm_model=f"{model.litellm_prefix}{model.id}",
                     api_key=api_key,
+                    api_base=api_base,
                     provider=provider,
+                    custom_llm_provider=custom_llm_provider,
                     # A stable id: LiteLLM reports it back as the deployment
                     # that answered, and per-request weights name it (own
                     # keys before OrcaRouter, see app/routes/chat.py).

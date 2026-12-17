@@ -121,6 +121,7 @@ const PROVIDERS = {
   minimax: "MiniMax",
   zai: "Z.ai",
   openrouter: "OpenRouter",
+  iteracompute: "IteraCompute",
   local: "This computer",
 };
 
