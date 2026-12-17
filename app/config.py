@@ -38,6 +38,7 @@ _PROVIDERS_FROM_ENV = (
     "minimax",
     "zai",          # Z.ai GLM. ZAI_API_KEY.
     "openrouter",
+    "iteracompute", # IteraCompute unified LLM gateway. ITERACOMPUTE_API_KEY.
 )
 
 
@@ -98,6 +99,11 @@ class Settings(BaseSettings):
     minimax_api_key: str | None = None
     zai_api_key: str | None = None
     openrouter_api_key: str | None = None
+    iteracompute_api_key: str | None = None
+    iteracompute_base_url: str = Field(
+        default="https://api.iteracompute.com/v1",
+        validation_alias=AliasChoices("iteracompute_base_url", "iteracompute_api_base"),
+    )
 
     # ── Hosted-as-upstream (standard fallback) ──
     # When configured (env or via dashboard), every catalog model gets an extra

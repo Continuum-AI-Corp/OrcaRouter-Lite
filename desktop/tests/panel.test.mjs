@@ -134,7 +134,7 @@ test("modelFamily knows the vendor behind a model name", () => {
 });
 
 test("providerName covers every provider id the engine reports", () => {
-  for (const [id, name] of [["orcarouter", "OrcaRouter"], ["anthropic", "Anthropic"], ["zai", "Z.ai"], ["openrouter", "OpenRouter"],
+  for (const [id, name] of [["orcarouter", "OrcaRouter"], ["anthropic", "Anthropic"], ["zai", "Z.ai"], ["openrouter", "OpenRouter"], ["iteracompute", "IteraCompute"],
     ["moonshot", "Moonshot"], ["local", "This computer"], ["mystery", "mystery"]]) {
     assert.equal(providerName(id), name);
   }

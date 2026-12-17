@@ -25,7 +25,7 @@ def providers_app(db_session, monkeypatch):
 
 
 ORDER = ["orcarouter", "anthropic", "openai", "google", "deepseek", "xai", "mistral", "groq", "together",
-         "fireworks", "cohere", "moonshot", "qwen", "minimax", "zai", "openrouter"]
+         "fireworks", "cohere", "moonshot", "qwen", "minimax", "zai", "openrouter", "iteracompute"]
 
 
 async def test_supported_providers_in_display_order(providers_app, seeded):
@@ -45,7 +45,11 @@ async def test_supported_providers_in_display_order(providers_app, seeded):
                                  "new": True, "checkable": True}
     assert by_id["qwen"]["env_var"] == "DASHSCOPE_API_KEY"
     assert by_id["minimax"]["checkable"] is False
-    assert {p["id"] for p in providers if p["new"]} == {"moonshot", "qwen", "minimax", "zai", "openrouter"}
+    assert by_id["iteracompute"]["checkable"] is False
+    assert by_id["iteracompute"]["env_var"] == "ITERACOMPUTE_API_KEY"
+    assert {p["id"] for p in providers if p["new"]} == {
+        "moonshot", "qwen", "minimax", "zai", "openrouter", "iteracompute",
+    }
     assert by_id["anthropic"]["key_hint"].startswith("sk-ant-")
 
 

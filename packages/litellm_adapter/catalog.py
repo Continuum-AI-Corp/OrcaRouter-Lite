@@ -57,6 +57,36 @@ _RESOLD: list["CatalogModel"] = []
 # Models where litellm doesn't tag mode but we know they're chat-capable.
 _FORCE_INCLUDE = {"o1", "o1-mini", "o3", "o3-mini"}
 
+# Curated flagship chat models served via IteraCompute's OpenAI-compatible
+# gateway (https://api.iteracompute.com/v1), priced per token in USD.
+# Upstream litellm.model_cost does not yet bundle IteraCompute, so these are
+# registered directly (via `_RESOLD` when an ID already belongs to another
+# provider, never taking an ID away from its original vendor).
+_ITERACOMPUTE_MODELS: tuple[tuple[str, bool, bool, bool, float, float], ...] = (
+    ("z-ai/glm-5.3-flash", True, True, True, 8.00e-08, 2.80e-07),
+    ("z-ai/glm-5.3", True, False, True, 8.20e-07, 2.88e-06),
+    ("deepseek/deepseek-v4.1-flash", True, False, True, 1.40e-07, 5.50e-07),
+    ("deepseek/deepseek-v4.1-flash-1214", True, True, True, 1.40e-07, 5.50e-07),
+    ("deepseek/deepseek-v4-pro-0813", True, False, True, 6.00e-07, 1.79e-06),
+    ("moonshotai/kimi-k3", True, True, True, 2.35e-06, 1.176e-05),
+    ("moonshotai/kimi-k3.1-pro", True, True, True, 1.60e-06, 8.00e-06),
+    ("minimax/minimax-m3.1-flash", True, True, False, 1.50e-07, 6.00e-07),
+    ("minimax/minimax-m4", True, True, False, 8.00e-07, 3.10e-06),
+    ("qwen/qwen3.7-plus", True, True, True, 3.84e-07, 1.536e-06),
+    ("qwen/qwen4-max", True, True, True, 1.50e-06, 4.50e-06),
+    ("anthropic/claude-fable-5-2", True, True, True, 8.00e-06, 4.00e-05),
+    ("anthropic/claude-opus-5-5", True, True, True, 4.00e-06, 2.00e-05),
+    ("anthropic/claude-sonnet-5-5", True, True, True, 2.00e-06, 1.00e-05),
+    ("anthropic/claude-haiku-5-5", True, True, False, 1.00e-07, 5.00e-07),
+    ("openai/gpt-6.2-astra", True, True, True, 8.00e-06, 4.00e-05),
+    ("openai/gpt-6.2-sol", True, True, True, 2.00e-06, 1.00e-05),
+    ("openai/gpt-6.1-terra", True, True, True, 1.00e-06, 5.00e-06),
+    ("openai/gpt-6-luna", True, True, True, 1.00e-07, 5.00e-07),
+    ("gemini/gemini-4-argon", True, True, True, 4.00e-06, 2.00e-05),
+    ("gemini/gemini-4-hydrogen", True, True, True, 1.50e-06, 7.50e-06),
+    ("gemini/gemini-3.8-flash", True, True, True, 7.50e-07, 3.75e-06),
+)
+
 # Excluded non-chat modes.
 _EXCLUDED_MODES = {"embedding", "image_generation", "audio_speech",
                    "audio_transcription", "rerank", "moderation"}
@@ -183,6 +213,23 @@ def _build_catalog_from_litellm() -> list[CatalogModel]:
             continue
         seen.add(entry.id)
         out.append(entry)
+
+    for _ic_id, _ic_tools, _ic_vis, _ic_json, _ic_in, _ic_out in _ITERACOMPUTE_MODELS:
+        _ic_entry = CatalogModel(
+            id=_ic_id,
+            provider="iteracompute",
+            litellm_prefix="openai/",
+            supports_tools=_ic_tools,
+            supports_vision=_ic_vis,
+            supports_json_mode=_ic_json,
+            input_cost_per_token=_ic_in,
+            output_cost_per_token=_ic_out,
+        )
+        if _ic_entry.id in seen:
+            _RESOLD.append(_ic_entry)
+            continue
+        seen.add(_ic_entry.id)
+        out.append(_ic_entry)
 
     # Make sure a few flagship aliases are always present even if the litellm
     # version pins a different canonical ID. This keeps demos / examples stable

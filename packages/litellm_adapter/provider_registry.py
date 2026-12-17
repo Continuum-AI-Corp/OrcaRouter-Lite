@@ -51,6 +51,8 @@ PROVIDERS: tuple[ProviderInfo, ...] = (
     ProviderInfo("zai", "Z.ai (GLM)", "", "ZAI_API_KEY", "https://z.ai/manage-apikey/apikey-list", new=True),
     ProviderInfo("openrouter", "OpenRouter", "sk-or-…", "OPENROUTER_API_KEY",
                  "https://openrouter.ai/settings/keys", new=True),
+    ProviderInfo("iteracompute", "IteraCompute", "sk-…", "ITERACOMPUTE_API_KEY",
+                 "https://iteracompute.com/api-keys", new=True),
 )
 
 BY_ID: dict[str, ProviderInfo] = {p.id: p for p in PROVIDERS}

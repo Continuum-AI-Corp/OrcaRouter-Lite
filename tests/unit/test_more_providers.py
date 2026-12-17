@@ -136,3 +136,41 @@ def test_agent_fallback_prefers_moonshot_for_kimi_and_zai_for_glm():
     assert kimi and set(kimi) <= {"kimi-k2.5", "kimi-k2.6"}
     glm = fallback_preferences("glm-9", deployable, catalog=CATALOG, is_agent_key=True, desktop_mode=True)
     assert glm and set(glm) <= {"glm-4.6", "glm-4.5-air"}
+
+
+def test_iteracompute_env_deployments_and_attribution(monkeypatch, isolated_env):
+    from app.config import Settings
+    from app.router_cache import build_deployments
+    from packages.litellm_adapter.hosted_fallback import resolve_provider_and_fallback
+
+    monkeypatch.setenv("ITERACOMPUTE_API_KEY", "sk-ic-test-key")
+    settings = Settings(_env_file=None)
+    env_keys = settings.env_provider_keys()
+    assert env_keys["iteracompute"] == "sk-ic-test-key"
+
+    deps = build_deployments(env_keys={"iteracompute": "sk-ic-test-key"}, db_keys=[], settings=settings)
+    flash = next(d for d in deps if d.model_name == "deepseek/deepseek-v4.1-flash")
+    assert flash.provider == "iteracompute"
+    assert flash.litellm_model == "openai/deepseek/deepseek-v4.1-flash"
+    assert flash.api_base == "https://api.iteracompute.com/v1"
+    assert flash.custom_llm_provider == "openai"
+
+    provider, fallback = resolve_provider_and_fallback(
+        deps,
+        hidden={"model_id": flash.deployment_id, "api_base": flash.api_base},
+        served_model="deepseek/deepseek-v4.1-flash",
+    )
+    assert (provider, fallback) == ("iteracompute", False)
+
+
+async def test_iteracompute_is_saved_unchecked():
+    async with _client(lambda req: httpx.Response(500)) as c:
+        r = await pc.check_key("iteracompute", "sk-ic-test", client=c, env={})
+    assert r["status"] == "unchecked"
+
+
+def test_iteracompute_key_shape_hint():
+    from app.routes.providers import provider_key_format_warning
+
+    assert provider_key_format_warning("iteracompute", "sk-ic-123456789") is None
+    assert provider_key_format_warning("iteracompute", "gsk_wrong") is not None

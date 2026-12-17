@@ -23,6 +23,7 @@ from app.routes.providers import (
         ("xai", "xai-grok-key"),
         ("deepseek", "sk-deepseek-abc"),
         ("orcarouter", "sk-orca-hosted-abc"),
+        ("iteracompute", "sk-ic-abc123456"),
         ("google", "AIzaSyAbcdEfGhIj"),
         ("google", '{"type": "service_account", "private_key": "x"}'),
         ("fireworks", "fw_abc123"),
@@ -46,6 +47,7 @@ def test_matching_or_unknown_provider_has_no_warning(provider, key):
         ("xai", "sk-wrong", "xai-"),
         ("deepseek", "gsk_wrong", "sk-"),
         ("orcarouter", "sk-not-orca", "sk-orca-"),
+        ("iteracompute", "gsk_wrong", "sk-"),
         ("fireworks", "sk-wrong", "fw_"),
         ("google", "abc", "AIza"),
         ("OpenAI", "abc", "OpenAI"),  # provider slug is case-insensitive
