@@ -1,4 +1,5 @@
-"""Models running on this computer (P2 · D1): Ollama, LM Studio, llama.cpp.
+"""Models running on this computer (P2 · D1): Ollama, LM Studio, llama.cpp,
+Rapid-MLX.
 
 The desktop engine probes each runtime's local API on its default port (or
 where the runtime's usual environment variable points), with a one-second
@@ -48,7 +49,7 @@ FIT_SHARE = 0.8
 @dataclass(frozen=True)
 class LocalModel:
     id: str            # "<runtime>/<name>", the model id requests and settings use
-    runtime: str       # "ollama" | "lmstudio" | "llamacpp"
+    runtime: str       # "ollama" | "lmstudio" | "llamacpp" | "rapidmlx"
     name: str          # the runtime's own name for it
     api_base: str      # the runtime's base URL, without /v1
     context: int | None
@@ -70,6 +71,7 @@ RUNTIMES: tuple[tuple[str, str, str, str], ...] = (
     ("ollama", "Ollama", "OLLAMA_HOST", "http://127.0.0.1:11434"),
     ("lmstudio", "LM Studio", "LMSTUDIO_BASE_URL", "http://127.0.0.1:1234"),
     ("llamacpp", "llama.cpp", "LLAMACPP_BASE_URL", "http://127.0.0.1:8080"),
+    ("rapidmlx", "Rapid-MLX", "RAPID_MLX_BASE_URL", "http://127.0.0.1:8000"),
 )
 
 _cache: tuple[float, list[Runtime]] | None = None
@@ -265,7 +267,29 @@ async def _llamacpp(http: httpx.AsyncClient, base: str) -> list[LocalModel]:
     return out
 
 
-_PROBES = {"ollama": _ollama, "lmstudio": _lmstudio, "llamacpp": _llamacpp}
+async def _rapidmlx(http: httpx.AsyncClient, base: str) -> list[LocalModel]:
+    """Rapid-MLX (Apple Silicon) lists its models with what each can do.
+    Port 8000 is a common default for other servers too (this gateway's own
+    server mode included): a server that lists none of Rapid-MLX's models
+    there isn't Rapid-MLX and counts as not running."""
+    listed = (await _get_json(http, f"{base}/v1/models")).get("data") or []
+    owned = [m for m in listed if isinstance(m, dict) and m.get("owned_by") == "rapid-mlx" and m.get("id")]
+    if not owned:
+        raise ValueError("no Rapid-MLX models on this address")
+    out = []
+    for m in owned:
+        caps = {c for c in m.get("capabilities") or [] if isinstance(c, str)}
+        if caps and "text" not in caps:  # rerankers, embedders
+            continue
+        ctx = m.get("context_window")
+        out.append(LocalModel(
+            id=f"rapidmlx/{m['id']}", runtime="rapidmlx", name=m["id"], api_base=base,
+            context=ctx if isinstance(ctx, int) else None, tools="tools" in caps, vision="vision" in caps,
+        ))
+    return out
+
+
+_PROBES = {"ollama": _ollama, "lmstudio": _lmstudio, "llamacpp": _llamacpp, "rapidmlx": _rapidmlx}
 
 
 def enabled(models: list[LocalModel], selection: list[str] | None) -> list[LocalModel]:

@@ -217,7 +217,7 @@ def local_match(ctx: RoutingContext, model: str) -> LocalMatch:
 
     Desktop only, and only for names nothing is deployed under: a deployed
     name (cloud or local) is served as asked.
-    - `ollama/…`, `lmstudio/…`, `llamacpp/…` always mean this computer:
+    - `ollama/…`, `lmstudio/…`, `llamacpp/…`, `rapidmlx/…` always mean this computer:
       if that model isn't turned on, or its runtime doesn't list it, the
       request is refused with a message saying so.
     - A bare name the runtime itself uses (what the user typed in Ollama,

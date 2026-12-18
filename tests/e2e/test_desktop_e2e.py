@@ -109,6 +109,7 @@ def stack(tmp_path_factory):
         "OLLAMA_HOST": f"127.0.0.1:{ollama_port}",
         "LMSTUDIO_BASE_URL": f"http://127.0.0.1:{closed_port}",
         "LLAMACPP_BASE_URL": f"http://127.0.0.1:{closed_port}",
+        "RAPID_MLX_BASE_URL": f"http://127.0.0.1:{closed_port}",
         # HOME moves to the throwaway folder; keep packages installed in the
         # runner's user site (pip --user) importable by the engine.
         "PYTHONUSERBASE": site.getuserbase(),

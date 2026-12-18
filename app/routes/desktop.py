@@ -899,8 +899,8 @@ async def local_runtimes(
     kc: KeyContext = Depends(require_app_caller),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    """Ollama, LM Studio and llama.cpp on this computer, with their models and
-    whether auto may use each (cached; at most a second per runtime)."""
+    """Ollama, LM Studio, llama.cpp and Rapid-MLX on this computer, with their
+    models and whether auto may use each (cached; at most a second per runtime)."""
     from packages.desktop import local_models
 
     runtimes = local_models.last() if local_models.disabled() else await local_models.discover()
