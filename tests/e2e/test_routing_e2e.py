@@ -71,6 +71,7 @@ def stack(tmp_path_factory):
         # Never probe runtimes really running on this machine.
         "LMSTUDIO_BASE_URL": f"http://127.0.0.1:{closed_port}",
         "LLAMACPP_BASE_URL": f"http://127.0.0.1:{closed_port}",
+        "RAPID_MLX_BASE_URL": f"http://127.0.0.1:{closed_port}",
         # A failed provider isn't retried or rested, so each test sees exactly what it sets up.
         "ROUTER_NUM_RETRIES_DEFAULT": "0", "ROUTER_COOLDOWN_SECONDS": "0",
     })

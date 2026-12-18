@@ -441,7 +441,7 @@ export function localModelDetail(m) {
   return m.tools ? parts : `${parts} · no tool use`;
 }
 
-const RUNTIME_INITIALS = { ollama: "OL", lmstudio: "LM", llamacpp: "LC" };
+const RUNTIME_INITIALS = { ollama: "OL", lmstudio: "LM", llamacpp: "LC", rapidmlx: "RM" };
 
 export function localView(runtimes) {
   const list = (runtimes || []).map((rt) => {

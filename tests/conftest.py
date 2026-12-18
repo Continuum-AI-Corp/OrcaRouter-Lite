@@ -78,7 +78,7 @@ def _no_update_check(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _no_local_model_discovery(monkeypatch):
-    """The desktop engine probes Ollama / LM Studio / llama.cpp on this
+    """The desktop engine probes Ollama / LM Studio / llama.cpp / Rapid-MLX on this
     machine; tests never do. Tests of discovery delete this variable."""
     monkeypatch.setenv("ORCA_NO_LOCAL_MODELS", "1")
     yield

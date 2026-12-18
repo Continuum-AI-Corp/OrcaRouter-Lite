@@ -220,7 +220,7 @@ export function setupCalls(engine) {
   return {
     // The one provider list, in display order (P1).
     supportedProviders: () => engine.request("GET", "/v1/providers/supported"),
-    // Ollama, LM Studio and llama.cpp found on this computer (P2).
+    // Ollama, LM Studio, llama.cpp and Rapid-MLX found on this computer (P2).
     localRuntimes: () => engine.request("GET", "/v1/app/local"),
     routing: () => engine.request("GET", "/v1/routing"),
     setStrategy: (strategy) => engine.request("PUT", "/v1/routing", { strategy }),

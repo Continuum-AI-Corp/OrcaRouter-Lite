@@ -1,8 +1,8 @@
 """P2 · D1: finding the models running on this computer.
 
-Ollama, LM Studio and llama.cpp's server are probed on their default ports
-(or where their usual environment variables point), with a short timeout so
-an absent runtime costs nothing. What they report (tools, vision, context
+Ollama, LM Studio, llama.cpp's server and Rapid-MLX are probed on their
+default ports (or where their usual environment variables point), with a
+short timeout so an absent runtime costs nothing. What they report (tools, vision, context
 size) decides which requests a local model can take.
 """
 
@@ -44,7 +44,7 @@ async def test_ollama_models_with_what_they_can_do():
     async with httpx.AsyncClient(transport=httpx.MockTransport(_ollama_handler)) as c:
         runtimes = await lm.discover(client=c, env={})
     by_id = {r.id: r for r in runtimes}
-    assert [r.id for r in runtimes] == ["ollama", "lmstudio", "llamacpp"]
+    assert [r.id for r in runtimes] == ["ollama", "lmstudio", "llamacpp", "rapidmlx"]
     ollama = by_id["ollama"]
     assert (ollama.name, ollama.url, ollama.running) == ("Ollama", "127.0.0.1:11434", True)
     models = {m.id: m for m in ollama.models}
@@ -54,6 +54,7 @@ async def test_ollama_models_with_what_they_can_do():
     assert models["ollama/tiny:1b"].context is None
     assert by_id["lmstudio"].running is False and by_id["lmstudio"].models == ()
     assert by_id["llamacpp"].running is False
+    assert by_id["rapidmlx"].running is False
 
 
 async def test_lm_studio_and_llama_cpp():
@@ -80,6 +81,54 @@ async def test_lm_studio_and_llama_cpp():
         "llamacpp/gpt-oss-20b", 131072, True, "http://127.0.0.1:8080")
 
 
+async def test_rapid_mlx_models_with_what_they_can_do():
+    def handler(req):
+        if req.url.port == 8000 and req.url.path == "/v1/models":
+            return httpx.Response(200, json={"object": "list", "data": [
+                {"id": "mlx-community/Qwen3.5-4B-MLX-4bit", "owned_by": "rapid-mlx", "context_window": 262144,
+                 "capabilities": ["text", "vision", "tools"]},
+                {"id": "mlx-community/plain-4bit", "owned_by": "rapid-mlx", "capabilities": ["text"]},
+                {"id": "mlx-community/Qwen3-Reranker-0.6B-4bit", "owned_by": "rapid-mlx", "capabilities": ["rerank"]},
+            ]})
+        raise httpx.ConnectError("refused", request=req)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+        runtimes = {r.id: r for r in await lm.discover(client=c, env={})}
+    rt = runtimes["rapidmlx"]
+    assert (rt.name, rt.url, rt.running) == ("Rapid-MLX", "127.0.0.1:8000", True)
+    qwen, plain = rt.models
+    assert (qwen.id, qwen.name, qwen.api_base) == (
+        "rapidmlx/mlx-community/Qwen3.5-4B-MLX-4bit", "mlx-community/Qwen3.5-4B-MLX-4bit", "http://127.0.0.1:8000")
+    assert (qwen.tools, qwen.vision, qwen.context) == (True, True, 262144)
+    assert (plain.tools, plain.vision, plain.context) == (False, False, None)
+    dep = lm.deployments([qwen])[0]
+    assert (dep.litellm_model, dep.api_base) == ("openai/mlx-community/Qwen3.5-4B-MLX-4bit", "http://127.0.0.1:8000/v1")
+
+
+async def test_rapid_mlx_ignores_other_servers_on_port_8000():
+    def handler(req):
+        if req.url.port == 8000 and req.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "gpt-4o", "owned_by": "openai"}, {"id": "some-model"}]})
+        raise httpx.ConnectError("refused", request=req)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+        runtimes = {r.id: r for r in await lm.discover(client=c, env={})}
+    assert runtimes["rapidmlx"].running is False and runtimes["rapidmlx"].models == ()
+
+
+@pytest.mark.parametrize("response", [httpx.Response(401, json={"detail": "auth"}),
+                                      httpx.Response(200, json={"object": "list", "data": []})])
+async def test_rapid_mlx_is_not_running_when_port_8000_lists_nothing_of_its_own(response):
+    def handler(req):
+        if req.url.port == 8000:
+            return response
+        raise httpx.ConnectError("refused", request=req)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+        runtimes = {r.id: r for r in await lm.discover(client=c, env={})}
+    assert runtimes["rapidmlx"].running is False
+
+
 async def test_lm_studio_without_its_rest_api_falls_back_to_the_openai_list():
     def handler(req):
         if req.url.port == 1234 and req.url.path == "/v1/models":
@@ -101,10 +150,10 @@ async def test_hosts_come_from_the_usual_environment_variables():
         raise httpx.ConnectError("refused", request=req)
 
     env = {"OLLAMA_HOST": "0.0.0.0:11500", "LMSTUDIO_BASE_URL": "http://10.0.0.5:4321/v1",
-           "LLAMACPP_BASE_URL": "http://localhost:9090"}
+           "LLAMACPP_BASE_URL": "http://localhost:9090", "RAPID_MLX_BASE_URL": "http://127.0.0.1:8100/v1"}
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
         runtimes = {r.id: r for r in await lm.discover(client=c, env=env)}
-    assert {"127.0.0.1:11500", "10.0.0.5:4321", "localhost:9090"} <= seen
+    assert {"127.0.0.1:11500", "10.0.0.5:4321", "localhost:9090", "127.0.0.1:8100"} <= seen
     assert runtimes["ollama"].url == "127.0.0.1:11500"
 
 
