@@ -15,6 +15,7 @@ from pydantic import ValidationError
 
 from app.protocols.anthropic import (
     AnthropicMessagesRequest,
+    flatten_openai_content,
     to_anthropic_response,
     to_openai_request,
 )
@@ -391,6 +392,18 @@ def test_multipart_list_content_flattens_to_a_text_block():
     ]
     out = to_anthropic_response(resp)
     assert out["content"] == [{"type": "text", "text": "Hello world"}]
+
+
+def test_flatten_openai_content_tolerates_a_null_text_part():
+    """A multi-part OpenAI content list may carry `{"type": "text", "text": null}`.
+    Joining that None used to raise TypeError and turn a valid upstream
+    response into a 500."""
+    assert flatten_openai_content([{"type": "text", "text": None}]) == ""
+    assert flatten_openai_content([
+        {"type": "text", "text": "Hello "},
+        {"type": "text", "text": None},
+        {"type": "text", "text": "world"},
+    ]) == "Hello world"
 
 
 def test_empty_content_and_no_tools_yields_empty_blocks():
