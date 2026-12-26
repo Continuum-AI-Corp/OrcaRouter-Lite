@@ -157,6 +157,21 @@ def test_tool_config_any_with_single_allowed_name_pins_function():
     assert out["tool_choice"] == {"type": "function", "function": {"name": "f"}}
 
 
+def test_empty_user_text_part_is_rejected_not_sent_as_empty_content():
+    """A user turn whose only part is `{"text": ""}` must not translate to
+    `{"role": "user", "content": ""}` — upstreams reject that as a
+    BadRequest the engine reports as a retryable 5xx. Empty text parts
+    alongside real parts are skipped, matching the Anthropic sibling."""
+    with pytest.raises(HTTPException) as exc:
+        _translate({"contents": [{"role": "user", "parts": [{"text": ""}]}]})
+    assert exc.value.status_code == 400
+
+    out = _translate({"contents": [{"role": "user", "parts": [
+        {"text": ""}, {"text": "hi"},
+    ]}]})
+    assert out["messages"] == [{"role": "user", "content": "hi"}]
+
+
 def test_empty_model_turn_keeps_empty_content():
     """Regression: a model turn with empty/missing parts (safety-filtered
     or compacted history echoes) must not become content=None with no
