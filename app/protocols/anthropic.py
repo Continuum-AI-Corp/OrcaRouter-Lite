@@ -397,7 +397,7 @@ def flatten_openai_content(content) -> str:
         return content or ""
     if isinstance(content, list):
         return "".join(
-            p.get("text", "") for p in content
+            p.get("text") or "" for p in content
             if isinstance(p, dict) and p.get("type") == "text"
         )
     return str(content)
